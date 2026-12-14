@@ -1,0 +1,2502 @@
+import React, { useState, useRef, useCallback, useMemo, useEffect, useLayoutEffect } from "react";
+import ForceGraph3D from "react-force-graph-3d";
+import * as THREE from "three";
+import { DndProvider } from "react-dnd";
+import { HTML5Backend } from "react-dnd-html5-backend";
+import {
+  Search, RotateCcw, Plus, Minus, X,
+  ChevronRight, Target,
+} from "lucide-react";
+import { CreateObjectWizard, slugObjectName, type PanelPreviewNode, type PanelPreviewEdge, type WizardEditInitial } from "./components/create-object-wizard";
+import { CreateObjectLauncher } from "./components/create-object-launcher";
+import { CreateObjectAIPanel } from "./components/create-object-ai-panel";
+import { CreateObjectTemplatePanel } from "./components/create-object-template-panel";
+import { ObjectPropertiesPanel } from "./components/object-properties-panel";
+import { ThemeToggle } from "./components/theme-toggle";
+import { type ObjectSettings } from "./types/object-settings";
+import { getGraphColors, getGraphBackground, getGraphLabelColor, getGraphLabelStyle, type GraphColorPalette, type GraphLabelStyle } from "./theme/graph-colors";
+import { GraphColorsProvider, useGraphColors } from "./theme/graph-colors-context";
+import { SabLogo } from "./components/sab-logo";
+import { useTheme } from "next-themes";
+
+type CreateMode = "launcher" | "manual" | "ai" | "template";
+
+// ─── TYPES ─────────────────────────────────────────────────────────────────────
+type NodeType = "object" | "field" | "layout";
+type EdgeType = "obj-obj" | "obj-field" | "obj-layout" | "field-field";
+
+interface GNode {
+  id: string; type: NodeType; label: string; x: number; y: number;
+  parentId?: string; fieldType?: string; required?: boolean;
+  layoutType?: string; relatedObjectId?: string;
+  description?: string; objectType?: string;
+  objectApiName?: string; starred?: boolean; tracked?: boolean; isPrimary?: boolean;
+  lifecycleStatus?: "Draft" | "Built" | "Deployed";
+  objectSettings?: ObjectSettings;
+}
+interface GEdge { id: string; from: string; to: string; type: EdgeType; }
+interface FGNode extends GNode { x: number; y: number; z: number; vx?: number; vy?: number; vz?: number; }
+interface FGLink { id: string; source: string | FGNode; target: string | FGNode; type: EdgeType; }
+interface DynNode {
+  id: string; type: NodeType; label: string;
+  x: number; y: number; z: number;
+  fx?: number; fy?: number; fz?: number;
+  parentId?: string; fieldType?: string; required?: boolean;
+  layoutType?: string;
+  description?: string; objectType?: string;
+  objectApiName?: string; starred?: boolean; tracked?: boolean; isPrimary?: boolean;
+  lifecycleStatus?: "Draft" | "Built" | "Deployed";
+  relatedObjectId?: string;
+  objectSettings?: ObjectSettings;
+}
+
+function isLookupLike(fieldType?: string) {
+  return fieldType === "Lookup" || fieldType === "Master Details";
+}
+
+function appendRelationshipEdges(oid: string, fields: any[], edges: GEdge[]) {
+  const seen = new Set<string>();
+  fields.forEach((f: any) => {
+    const relId = f.relatedObjectId as string | undefined;
+    if (!relId || !isLookupLike(f.fieldType)) return;
+    const key = `${oid}->${relId}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    edges.push({
+      id: `oo_${oid}_${relId}_${edges.length}`,
+      from: oid,
+      to: relId,
+      type: "obj-obj",
+    });
+  });
+}
+
+function pos3(x: number, y: number, z: number) {
+  return { x, y, z };
+}
+
+function childOrbit(cx: number, cy: number, cz: number, index: number, total: number, radius: number) {
+  const angle = total > 0 ? (index / total) * Math.PI * 2 : 0;
+  return pos3(
+    cx + radius * Math.cos(angle),
+    cy + (index % 2 === 0 ? 5 : -5),
+    cz + radius * Math.sin(angle),
+  );
+}
+
+// ─── OBJECT POSITIONS (2D seed, scaled to 3D) ──────────────────────────────────
+const OP: Record<string, [number, number]> = {
+  emp: [2000, 1500], dep: [1280, 820], job: [2720, 780], loc: [3100, 1450],
+  att: [1020, 1480], lev: [1260, 2200], pay: [830, 1020],
+  per: [2750, 2100], pro: [3020, 1780], tra: [2080, 2480],
+};
+
+const OBJECTS = [
+  { id: "emp", label: "Employee",     desc: "Stores employee information and profile data.",  objType: "Custom Object" },
+  { id: "dep", label: "Department",   desc: "Represents organizational departments.",          objType: "Custom Object" },
+  { id: "job", label: "Job Role",     desc: "Defines job roles and career levels.",            objType: "Custom Object" },
+  { id: "loc", label: "Location",     desc: "Office and work site locations.",                 objType: "Custom Object" },
+  { id: "att", label: "Attendance",   desc: "Tracks daily attendance and hours worked.",       objType: "Custom Object" },
+  { id: "lev", label: "Leave Request",desc: "Employee leave applications and approvals.",      objType: "Custom Object" },
+  { id: "pay", label: "Payroll",      desc: "Monthly payroll and compensation records.",       objType: "Custom Object" },
+  { id: "per", label: "Performance",  desc: "Employee performance reviews and ratings.",       objType: "Custom Object" },
+  { id: "pro", label: "Project",      desc: "Company projects and team assignments.",          objType: "Custom Object" },
+  { id: "tra", label: "Training",     desc: "Training programs and certifications.",           objType: "Custom Object" },
+];
+
+interface FieldDef {
+  id: string; label: string; parentId: string; fieldType: string; required: boolean;
+  relatedObjectId?: string; starred?: boolean; tracked?: boolean; isPrimary?: boolean;
+}
+const FIELDS: FieldDef[] = [
+  { id: "emp_id",     label: "Employee ID",       parentId: "emp", fieldType: "Text",      required: true,  isPrimary: true, tracked: true },
+  { id: "emp_fname",  label: "First Name",         parentId: "emp", fieldType: "Text",      required: true,  starred: true, tracked: true },
+  { id: "emp_lname",  label: "Last Name",          parentId: "emp", fieldType: "Text",      required: true,  starred: true },
+  { id: "emp_email",  label: "Email",              parentId: "emp", fieldType: "Email",     required: true,  starred: true, tracked: true },
+  { id: "emp_phone",  label: "Phone",              parentId: "emp", fieldType: "Phone",     required: false },
+  { id: "emp_dob",    label: "Date of Birth",      parentId: "emp", fieldType: "Date",      required: false },
+  { id: "emp_join",   label: "Joining Date",       parentId: "emp", fieldType: "Date",      required: true,  tracked: true },
+  { id: "emp_dep",    label: "Department",         parentId: "emp", fieldType: "Lookup",    required: true,  relatedObjectId: "dep", starred: true, tracked: true },
+  { id: "emp_job",    label: "Job Role",           parentId: "emp", fieldType: "Lookup",    required: true,  relatedObjectId: "job", starred: true },
+  { id: "emp_mgr",    label: "Manager",            parentId: "emp", fieldType: "Lookup",    required: false, relatedObjectId: "emp" },
+  { id: "emp_loc",    label: "Location",           parentId: "emp", fieldType: "Lookup",    required: false, relatedObjectId: "loc" },
+  { id: "emp_status", label: "Employment Status",  parentId: "emp", fieldType: "Select",    required: true,  tracked: true },
+  { id: "emp_salary", label: "Salary",             parentId: "emp", fieldType: "Currency",  required: false, tracked: true },
+  { id: "emp_photo",  label: "Profile Photo",      parentId: "emp", fieldType: "File",      required: false },
+  { id: "dep_id",     label: "Department ID",      parentId: "dep", fieldType: "Text",      required: true  },
+  { id: "dep_name",   label: "Department Name",    parentId: "dep", fieldType: "Text",      required: true  },
+  { id: "dep_head",   label: "Department Head",    parentId: "dep", fieldType: "Lookup",    required: false, relatedObjectId: "emp" },
+  { id: "dep_desc",   label: "Description",        parentId: "dep", fieldType: "Long Text", required: false },
+  { id: "dep_loc",    label: "Location",           parentId: "dep", fieldType: "Lookup",    required: false, relatedObjectId: "loc" },
+  { id: "dep_status", label: "Status",             parentId: "dep", fieldType: "Select",    required: true  },
+  { id: "dep_budget", label: "Budget",             parentId: "dep", fieldType: "Currency",  required: false },
+  { id: "dep_phone",  label: "Phone",              parentId: "dep", fieldType: "Phone",     required: false },
+  { id: "dep_email",  label: "Email",              parentId: "dep", fieldType: "Email",     required: false },
+  { id: "dep_cost",   label: "Cost Center",        parentId: "dep", fieldType: "Text",      required: false },
+  { id: "job_id",     label: "Role ID",            parentId: "job", fieldType: "Text",      required: true  },
+  { id: "job_name",   label: "Role Name",          parentId: "job", fieldType: "Text",      required: true  },
+  { id: "job_dep",    label: "Department",         parentId: "job", fieldType: "Lookup",    required: false, relatedObjectId: "dep" },
+  { id: "job_desc",   label: "Description",        parentId: "job", fieldType: "Long Text", required: false },
+  { id: "job_level",  label: "Level",              parentId: "job", fieldType: "Select",    required: false },
+  { id: "job_status", label: "Status",             parentId: "job", fieldType: "Select",    required: true  },
+  { id: "job_range",  label: "Salary Range",       parentId: "job", fieldType: "Text",      required: false },
+  { id: "job_rto",    label: "Reports To",         parentId: "job", fieldType: "Lookup",    required: false, relatedObjectId: "job" },
+  { id: "loc_id",     label: "Location ID",        parentId: "loc", fieldType: "Text",      required: true  },
+  { id: "loc_name",   label: "Location Name",      parentId: "loc", fieldType: "Text",      required: true  },
+  { id: "loc_addr",   label: "Address",            parentId: "loc", fieldType: "Text",      required: false },
+  { id: "loc_city",   label: "City",               parentId: "loc", fieldType: "Text",      required: false },
+  { id: "loc_state",  label: "State",              parentId: "loc", fieldType: "Text",      required: false },
+  { id: "loc_country",label: "Country",            parentId: "loc", fieldType: "Text",      required: false },
+  { id: "loc_postal", label: "Postal Code",        parentId: "loc", fieldType: "Text",      required: false },
+  { id: "loc_phone",  label: "Phone",              parentId: "loc", fieldType: "Phone",     required: false },
+  { id: "loc_status", label: "Status",             parentId: "loc", fieldType: "Select",    required: true  },
+  { id: "att_id",     label: "Attendance ID",      parentId: "att", fieldType: "Text",      required: true  },
+  { id: "att_emp",    label: "Employee",           parentId: "att", fieldType: "Lookup",    required: true,  relatedObjectId: "emp" },
+  { id: "att_date",   label: "Date",               parentId: "att", fieldType: "Date",      required: true  },
+  { id: "att_cin",    label: "Check In",           parentId: "att", fieldType: "Time",      required: false },
+  { id: "att_cout",   label: "Check Out",          parentId: "att", fieldType: "Time",      required: false },
+  { id: "att_status", label: "Status",             parentId: "att", fieldType: "Select",    required: true  },
+  { id: "att_hours",  label: "Hours Worked",       parentId: "att", fieldType: "Number",    required: false },
+  { id: "att_ot",     label: "Overtime Hours",     parentId: "att", fieldType: "Number",    required: false },
+  { id: "lev_id",     label: "Request ID",         parentId: "lev", fieldType: "Text",      required: true  },
+  { id: "lev_emp",    label: "Employee",           parentId: "lev", fieldType: "Lookup",    required: true,  relatedObjectId: "emp" },
+  { id: "lev_type",   label: "Leave Type",         parentId: "lev", fieldType: "Select",    required: true  },
+  { id: "lev_start",  label: "Start Date",         parentId: "lev", fieldType: "Date",      required: true  },
+  { id: "lev_end",    label: "End Date",           parentId: "lev", fieldType: "Date",      required: true  },
+  { id: "lev_status", label: "Status",             parentId: "lev", fieldType: "Select",    required: true  },
+  { id: "lev_reason", label: "Reason",             parentId: "lev", fieldType: "Long Text", required: false },
+  { id: "lev_appr",   label: "Approved By",        parentId: "lev", fieldType: "Lookup",    required: false, relatedObjectId: "emp" },
+  { id: "pay_id",     label: "Payroll ID",         parentId: "pay", fieldType: "Text",      required: true  },
+  { id: "pay_emp",    label: "Employee",           parentId: "pay", fieldType: "Lookup",    required: true,  relatedObjectId: "emp" },
+  { id: "pay_period", label: "Pay Period",         parentId: "pay", fieldType: "Text",      required: true  },
+  { id: "pay_basic",  label: "Basic Salary",       parentId: "pay", fieldType: "Currency",  required: true  },
+  { id: "pay_allow",  label: "Allowances",         parentId: "pay", fieldType: "Currency",  required: false },
+  { id: "pay_ded",    label: "Deductions",         parentId: "pay", fieldType: "Currency",  required: false },
+  { id: "pay_net",    label: "Net Pay",            parentId: "pay", fieldType: "Currency",  required: true  },
+  { id: "pay_date",   label: "Payment Date",       parentId: "pay", fieldType: "Date",      required: true  },
+  { id: "pay_status", label: "Status",             parentId: "pay", fieldType: "Select",    required: true  },
+  { id: "per_id",     label: "Review ID",          parentId: "per", fieldType: "Text",      required: true  },
+  { id: "per_emp",    label: "Employee",           parentId: "per", fieldType: "Lookup",    required: true,  relatedObjectId: "emp" },
+  { id: "per_period", label: "Review Period",      parentId: "per", fieldType: "Text",      required: true  },
+  { id: "per_rating", label: "Rating",             parentId: "per", fieldType: "Number",    required: true  },
+  { id: "per_goals",  label: "Goals",              parentId: "per", fieldType: "Long Text", required: false },
+  { id: "per_achiev", label: "Achievements",       parentId: "per", fieldType: "Long Text", required: false },
+  { id: "per_comments",label:"Manager Comments",   parentId: "per", fieldType: "Long Text", required: false },
+  { id: "per_status", label: "Status",             parentId: "per", fieldType: "Select",    required: true  },
+  { id: "pro_id",     label: "Project ID",         parentId: "pro", fieldType: "Text",      required: true  },
+  { id: "pro_name",   label: "Project Name",       parentId: "pro", fieldType: "Text",      required: true  },
+  { id: "pro_desc",   label: "Description",        parentId: "pro", fieldType: "Long Text", required: false },
+  { id: "pro_start",  label: "Start Date",         parentId: "pro", fieldType: "Date",      required: false },
+  { id: "pro_end",    label: "End Date",           parentId: "pro", fieldType: "Date",      required: false },
+  { id: "pro_status", label: "Status",             parentId: "pro", fieldType: "Select",    required: true  },
+  { id: "pro_mgr",    label: "Manager",            parentId: "pro", fieldType: "Lookup",    required: false, relatedObjectId: "emp" },
+  { id: "pro_dep",    label: "Department",         parentId: "pro", fieldType: "Lookup",    required: false, relatedObjectId: "dep" },
+  { id: "pro_budget", label: "Budget",             parentId: "pro", fieldType: "Currency",  required: false },
+  { id: "tra_id",     label: "Training ID",        parentId: "tra", fieldType: "Text",      required: true  },
+  { id: "tra_name",   label: "Training Name",      parentId: "tra", fieldType: "Text",      required: true  },
+  { id: "tra_desc",   label: "Description",        parentId: "tra", fieldType: "Long Text", required: false },
+  { id: "tra_type",   label: "Type",               parentId: "tra", fieldType: "Select",    required: false },
+  { id: "tra_start",  label: "Start Date",         parentId: "tra", fieldType: "Date",      required: false },
+  { id: "tra_end",    label: "End Date",           parentId: "tra", fieldType: "Date",      required: false },
+  { id: "tra_trainer",label: "Trainer",            parentId: "tra", fieldType: "Text",      required: false },
+  { id: "tra_status", label: "Status",             parentId: "tra", fieldType: "Select",    required: true  },
+  { id: "tra_dep",    label: "Department",         parentId: "tra", fieldType: "Lookup",    required: false, relatedObjectId: "dep" },
+];
+
+interface LayoutDef { id: string; label: string; parentId: string; layoutType: string; }
+const LAYOUTS: LayoutDef[] = [
+  { id: "lay_emp_entry",   label: "Employee Entry",      parentId: "emp", layoutType: "Form View"     },
+  { id: "lay_emp_details", label: "Employee Details",    parentId: "emp", layoutType: "Detail View"   },
+  { id: "lay_emp_list",    label: "Employee List",       parentId: "emp", layoutType: "List View"     },
+  { id: "lay_emp_search",  label: "Employee Search",     parentId: "emp", layoutType: "Search View"   },
+  { id: "lay_emp_summary", label: "Employee Summary",    parentId: "emp", layoutType: "Summary View"  },
+  { id: "lay_dep_list",    label: "Department List",     parentId: "dep", layoutType: "List View"     },
+  { id: "lay_dep_details", label: "Department Details",  parentId: "dep", layoutType: "Detail View"   },
+  { id: "lay_dep_entry",   label: "Department Entry",    parentId: "dep", layoutType: "Form View"     },
+  { id: "lay_job_list",    label: "Role List",           parentId: "job", layoutType: "List View"     },
+  { id: "lay_job_details", label: "Role Details",        parentId: "job", layoutType: "Detail View"   },
+  { id: "lay_job_entry",   label: "Role Entry",          parentId: "job", layoutType: "Form View"     },
+  { id: "lay_loc_list",    label: "Location List",       parentId: "loc", layoutType: "List View"     },
+  { id: "lay_loc_details", label: "Location Details",    parentId: "loc", layoutType: "Detail View"   },
+  { id: "lay_att_log",     label: "Attendance Log",      parentId: "att", layoutType: "List View"     },
+  { id: "lay_att_report",  label: "Attendance Report",   parentId: "att", layoutType: "Report View"   },
+  { id: "lay_att_mark",    label: "Mark Attendance",     parentId: "att", layoutType: "Form View"     },
+  { id: "lay_lev_apply",   label: "Leave Application",   parentId: "lev", layoutType: "Form View"     },
+  { id: "lay_lev_status",  label: "Leave Status",        parentId: "lev", layoutType: "Detail View"   },
+  { id: "lay_lev_appr",    label: "Leave Approval",      parentId: "lev", layoutType: "Approval View" },
+  { id: "lay_lev_cal",     label: "Leave Calendar",      parentId: "lev", layoutType: "Calendar View" },
+  { id: "lay_pay_summary", label: "Payroll Summary",     parentId: "pay", layoutType: "Summary View"  },
+  { id: "lay_pay_entry",   label: "Payroll Entry",       parentId: "pay", layoutType: "Form View"     },
+  { id: "lay_pay_slip",    label: "Pay Slip",            parentId: "pay", layoutType: "Print View"    },
+  { id: "lay_per_review",  label: "Performance Review",  parentId: "per", layoutType: "Detail View"   },
+  { id: "lay_per_history", label: "Review History",      parentId: "per", layoutType: "List View"     },
+  { id: "lay_per_form",    label: "Review Form",         parentId: "per", layoutType: "Form View"     },
+  { id: "lay_pro_list",    label: "Project List",        parentId: "pro", layoutType: "List View"     },
+  { id: "lay_pro_details", label: "Project Details",     parentId: "pro", layoutType: "Detail View"   },
+  { id: "lay_pro_entry",   label: "Project Entry",       parentId: "pro", layoutType: "Form View"     },
+  { id: "lay_tra_list",    label: "Training List",       parentId: "tra", layoutType: "List View"     },
+  { id: "lay_tra_details", label: "Training Details",    parentId: "tra", layoutType: "Detail View"   },
+  { id: "lay_tra_enroll",  label: "Training Enrollment", parentId: "tra", layoutType: "Form View"     },
+];
+
+const OBJ_OBJ: [string, string][] = [
+  ["emp","dep"],["emp","job"],["emp","loc"],["emp","att"],
+  ["emp","lev"],["emp","pay"],["emp","per"],["emp","pro"],
+  ["emp","tra"],["dep","job"],["dep","loc"],["pro","dep"],["tra","dep"],
+];
+
+// ─── GRAPH BUILDER ─────────────────────────────────────────────────────────────
+function buildGraph(): { nodes: GNode[]; edges: GEdge[] } {
+  const nodes: GNode[] = [];
+  const edges: GEdge[] = [];
+
+  // Object nodes
+  OBJECTS.forEach(o => nodes.push({ id: o.id, type: "object", label: o.label, x: OP[o.id][0], y: OP[o.id][1], description: o.desc, objectType: o.objType }));
+
+  // Field nodes — orbit parent object
+  const fieldsByParent: Record<string, FieldDef[]> = {};
+  FIELDS.forEach(f => { (fieldsByParent[f.parentId] = fieldsByParent[f.parentId] ?? []).push(f); });
+  Object.entries(fieldsByParent).forEach(([pid, fields]) => {
+    const [cx, cy] = OP[pid];
+    fields.forEach((f, i) => {
+      const angle = (i / fields.length) * Math.PI * 2;
+      const r = 210;
+      nodes.push({
+        id: f.id, type: "field", label: f.label,
+        x: cx + r * Math.cos(angle), y: cy + r * Math.sin(angle),
+        parentId: f.parentId, fieldType: f.fieldType, required: f.required,
+        relatedObjectId: f.relatedObjectId,
+        starred: Boolean(f.starred), tracked: Boolean(f.tracked), isPrimary: Boolean(f.isPrimary),
+      });
+      edges.push({ id: `of_${pid}_${f.id}`, from: pid, to: f.id, type: "obj-field" });
+      if (f.relatedObjectId && f.relatedObjectId !== f.parentId) {
+        edges.push({ id: `ff_${f.id}_${f.relatedObjectId}`, from: f.id, to: f.relatedObjectId, type: "field-field" });
+      }
+    });
+  });
+
+  // Layout nodes — orbit parent object on opposite side
+  const layoutsByParent: Record<string, LayoutDef[]> = {};
+  LAYOUTS.forEach(l => { (layoutsByParent[l.parentId] = layoutsByParent[l.parentId] ?? []).push(l); });
+  Object.entries(layoutsByParent).forEach(([pid, layouts]) => {
+    const [cx, cy] = OP[pid];
+    layouts.forEach((l, i) => {
+      const angle = Math.PI + (i / layouts.length) * Math.PI * 2;
+      const r = 250;
+      nodes.push({ id: l.id, type: "layout", label: l.label, x: cx + r * Math.cos(angle), y: cy + r * Math.sin(angle), parentId: l.parentId, layoutType: l.layoutType });
+      edges.push({ id: `ol_${pid}_${l.id}`, from: pid, to: l.id, type: "obj-layout" });
+    });
+  });
+
+  OBJ_OBJ.forEach(([a, b]) => edges.push({ id: `oo_${a}_${b}`, from: a, to: b, type: "obj-obj" }));
+  return { nodes, edges };
+}
+
+// ─── CONNECTIVITY ──────────────────────────────────────────────────────────────
+function getConnectivity(selectedId: string | null, edges: GEdge[], nodeMap: Map<string, GNode>) {
+  if (!selectedId) return { direct: new Set<string>(), second: new Set<string>() };
+  const direct = new Set<string>();
+  edges.forEach(e => {
+    if (e.from === selectedId) direct.add(e.to);
+    if (e.to === selectedId) direct.add(e.from);
+  });
+  const sel = nodeMap.get(selectedId);
+  if (sel?.parentId) direct.add(sel.parentId);
+  direct.delete(selectedId);
+  const second = new Set<string>();
+  direct.forEach(dId => {
+    edges.forEach(e => {
+      const other = e.from === dId ? e.to : e.to === dId ? e.from : null;
+      if (other && other !== selectedId && !direct.has(other)) second.add(other);
+    });
+  });
+  return { direct, second };
+}
+
+// ─── THREE.JS HELPERS ──────────────────────────────────────────────────────────
+// Lazy singleton white glow texture — all node sprites share this, tinted via material.color
+let _glowTex: THREE.CanvasTexture | null = null;
+function getGlowTex(): THREE.CanvasTexture {
+  if (_glowTex) return _glowTex;
+  const s = 256;
+  const c = document.createElement("canvas");
+  c.width = c.height = s;
+  const ctx = c.getContext("2d")!;
+  const g = ctx.createRadialGradient(s/2, s/2, 0, s/2, s/2, s/2);
+  g.addColorStop(0,    "rgba(255,255,255,1)");
+  g.addColorStop(0.12, "rgba(255,255,255,0.95)");
+  g.addColorStop(0.3,  "rgba(255,255,255,0.6)");
+  g.addColorStop(0.55, "var(--app-scrollbar-thumb)");
+  g.addColorStop(0.8,  "rgba(255,255,255,0.04)");
+  g.addColorStop(1,    "rgba(255,255,255,0)");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, s, s);
+  _glowTex = new THREE.CanvasTexture(c);
+  return _glowTex;
+}
+
+/** High-DPI canvas label — sharp when zoomed; draws above solid spheres. */
+function makeLabel(
+  text: string,
+  color: string,
+  fontSize = 13,
+  labelStyle: GraphLabelStyle = { stroke: "rgba(0,0,0,0.92)", skipStroke: false, strokeWidth: 3.2 },
+): THREE.Sprite {
+  const dpr = Math.min(3, Math.max(2, (typeof window !== "undefined" ? window.devicePixelRatio : 2) || 2));
+  const fontPx = Math.round(fontSize * dpr);
+  const padX = Math.round(22 * dpr);
+  const padY = Math.round(14 * dpr);
+  const font = `600 ${fontPx}px Inter, system-ui, sans-serif`;
+
+  const measure = document.createElement("canvas").getContext("2d")!;
+  measure.font = font;
+  const raw = (text || "").trim() || " ";
+  const maxChars = 28;
+  const display = raw.length > maxChars ? `${raw.slice(0, maxChars - 1)}…` : raw;
+  const textW = Math.ceil(measure.measureText(display).width);
+
+  const canvasW = Math.ceil(textW + padX * 2);
+  const canvasH = Math.ceil(fontPx + padY * 2);
+  const c = document.createElement("canvas");
+  c.width = canvasW;
+  c.height = canvasH;
+  const ctx = c.getContext("2d")!;
+  ctx.font = font;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  const cx = canvasW / 2;
+  const cy = canvasH / 2;
+  // Outline/halo so glyphs stay readable over spheres in both themes
+  if (!labelStyle.skipStroke) {
+    ctx.lineJoin = "round";
+    ctx.miterLimit = 2;
+    ctx.strokeStyle = labelStyle.stroke;
+    ctx.lineWidth = Math.max(3, labelStyle.strokeWidth * dpr);
+    ctx.strokeText(display, cx, cy);
+  }
+  ctx.fillStyle = color;
+  ctx.fillText(display, cx, cy);
+
+  const tex = new THREE.CanvasTexture(c);
+  if ("colorSpace" in tex) (tex as THREE.CanvasTexture & { colorSpace: string }).colorSpace = THREE.SRGBColorSpace;
+  tex.generateMipmaps = false;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.needsUpdate = true;
+
+  const mat = new THREE.SpriteMaterial({
+    map: tex,
+    transparent: true,
+    depthTest: false,
+    depthWrite: false,
+    sizeAttenuation: true,
+  });
+  const s = new THREE.Sprite(mat);
+  s.renderOrder = 30;
+  const worldH = (fontSize / 13) * 5.4;
+  const worldW = worldH * (canvasW / canvasH);
+  s.scale.set(worldW, worldH, 1);
+  (s as any).__baseScale = { x: worldW, y: worldH };
+  return s;
+}
+
+// ─── COLOR PALETTE (theme-aware via GraphColorsProvider) ───────────────────────
+function isLookupField(fieldType?: string) {
+  return fieldType === "Lookup" || fieldType === "Master Details";
+}
+
+function fieldGraphColor(c: GraphColorPalette, fieldType?: string) {
+  return isLookupField(fieldType) ? c.fieldLookup : c.field;
+}
+
+function baseNodeColor(c: GraphColorPalette, n: GNode): string {
+  if (n.type === "object") return c.object;
+  if (n.type === "field")  return fieldGraphColor(c, n.fieldType);
+  return c.layout;
+}
+
+const SPHERE_GEO = {
+  object: new THREE.SphereGeometry(6.2, 32, 32),
+  field:  new THREE.SphereGeometry(2.9, 24, 24),
+  layout: new THREE.SphereGeometry(2.2, 20, 20),
+};
+
+// ─── UI SUB-COMPONENTS ─────────────────────────────────────────────────────────
+function Section({ title, count, children }: { title: string; count?: number; children: React.ReactNode }) {
+  return (
+    <div className="mb-5">
+      <div className="mb-2 flex items-center gap-2">
+        <span className="text-xs font-medium uppercase tracking-wide" style={{ color: "var(--app-text-muted)" }}>{title}</span>
+        {count !== undefined && <span className="text-xs" style={{ color: "var(--app-text-muted)" }}>{count}</span>}
+        <div style={{ flex: 1, height: 1, background: "var(--app-border)" }} />
+      </div>
+      {children}
+    </div>
+  );
+}
+
+function RowBtn({ onClick, children }: { onClick: () => void; children: React.ReactNode }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      style={{
+        display: "flex", alignItems: "center", gap: 8, width: "100%",
+        marginBottom: 2, padding: "6px 8px", borderRadius: 8, border: "none",
+        background: "transparent", cursor: "pointer", fontFamily: "inherit",
+        fontSize: 13, fontWeight: 400, textAlign: "left", color: "var(--app-text-primary)",
+      }}
+      onMouseEnter={e => { e.currentTarget.style.background = "var(--app-shell-bg-hover)"; }}
+      onMouseLeave={e => { e.currentTarget.style.background = "transparent"; }}
+    >
+      {children}
+    </button>
+  );
+}
+
+function DetailPanel({ node, nodeMap, edges, onClose, onNodeSelect }: {
+  node: GNode; nodeMap: Map<string, GNode>; edges: GEdge[];
+  onClose: () => void; onNodeSelect: (n: GNode) => void;
+}) {
+  const COLOR = useGraphColors();
+  const parentNode = node.parentId ? nodeMap.get(node.parentId) : undefined;
+  const objFields   = FIELDS.filter(f => f.parentId === node.id);
+  const objLayouts  = LAYOUTS.filter(l => l.parentId === node.id);
+  const objDef      = OBJECTS.find(o => o.id === node.id);
+  const fieldDef    = FIELDS.find(f => f.id === node.id);
+  const layoutDef   = LAYOUTS.find(l => l.id === node.id);
+
+  const connectedObjIds = new Set<string>();
+  edges.forEach(e => {
+    if (e.type === "obj-obj") {
+      if (e.from === node.id) connectedObjIds.add(e.to);
+      if (e.to   === node.id) connectedObjIds.add(e.from);
+    }
+  });
+  const connectedObjs = Array.from(connectedObjIds).map(id => nodeMap.get(id)).filter(Boolean) as GNode[];
+  const layoutFields  = node.type === "layout" && node.parentId ? FIELDS.filter(f => f.parentId === node.parentId).slice(0, 8) : [];
+  const fieldLayouts  = node.type === "field"  && node.parentId ? LAYOUTS.filter(l => l.parentId === node.parentId).slice(0, 4) : [];
+
+  const typeColor = node.type === "object" ? COLOR.objectBright : node.type === "field" ? COLOR.fieldLookup : COLOR.layoutBright;
+
+  return (
+    <div className="absolute right-0 bottom-0 z-20 flex flex-col overflow-hidden"
+      style={{ top: 52, width: 400, background: "var(--app-shell-bg-panel)", borderLeft: "1px solid var(--app-border)", backdropFilter: "blur(20px)", animation: "panelIn 0.35s cubic-bezier(0.25,0.46,0.45,0.94)" }}>
+      <style>{`@keyframes panelIn{from{transform:translateX(28px);opacity:0}to{transform:translateX(0);opacity:1}}`}</style>
+
+      <div className="shrink-0 border-b border-border px-5 pb-4 pt-5">
+        <div className="mb-2 flex items-center justify-between">
+          <span className="font-semibold uppercase tracking-widest" style={{ color: typeColor, fontSize: 10 }}>{node.type.toUpperCase()}</span>
+          <button type="button" onClick={onClose} aria-label="Close"
+            style={{ display: "flex", alignItems: "center", justifyContent: "center", width: 28, height: 28, borderRadius: 8, border: "none", background: "transparent", cursor: "pointer", color: "var(--app-text-muted)" }}>
+            <X size={14} />
+          </button>
+        </div>
+        <h2 className="mb-1.5 font-semibold text-foreground" style={{ fontSize: 16 }}>{node.label}</h2>
+        {node.type === "object" && objDef  && <p className="text-sm leading-relaxed text-muted-foreground">{objDef.desc}</p>}
+        {node.type === "field"  && fieldDef  && <p className="text-sm text-muted-foreground">{fieldDef.fieldType} field in <span style={{ color: COLOR.objectBright }}>{parentNode?.label}</span></p>}
+        {node.type === "layout" && layoutDef && <p className="text-sm text-muted-foreground">{layoutDef.layoutType} · <span style={{ color: COLOR.objectBright }}>{parentNode?.label}</span></p>}
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4 [scrollbar-color:var(--app-scrollbar-thumb)_transparent] [scrollbar-width:thin]">
+        {node.type === "object" && (
+          <>
+            <div className="mb-5 grid grid-cols-2 gap-3">
+              {[["Object Type", objDef?.objType ?? "Custom Object"], ["Status", "Active"], ["Created", "Jun 12, 2026"], ["Last Updated", "Jul 20, 2026"]].map(([k,v]) => (
+                <div key={k}>
+                  <div className="mb-0.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">{k}</div>
+                  <div className="text-sm text-foreground">{v}</div>
+                </div>
+              ))}
+            </div>
+            <Section title="FIELDS" count={objFields.length}>
+              {objFields.map(f => (
+                <RowBtn key={f.id} onClick={() => { const n = nodeMap.get(f.id); if (n) onNodeSelect(n); }}>
+                  <div className="size-1.5 shrink-0 rounded-full" style={{ background: fieldGraphColor(COLOR, f.fieldType) }} />
+                  <span className="flex-1 text-sm text-foreground">{f.label}</span>
+                  <span className="text-xs text-muted-foreground">{f.fieldType}</span>
+                  {f.required && <span className="text-[10px] opacity-80" style={{ color: COLOR.fieldLookup }}>REQ</span>}
+                </RowBtn>
+              ))}
+            </Section>
+            {connectedObjs.length > 0 && (
+              <Section title="RELATIONSHIPS" count={connectedObjs.length}>
+                {connectedObjs.map(obj => (
+                  <RowBtn key={obj.id} onClick={() => onNodeSelect(obj)}>
+                    <div className="size-2 shrink-0 rounded-full border-[1.5px] bg-transparent" style={{ borderColor: COLOR.objectBright }} />
+                    <span className="flex-1 text-sm text-foreground">{obj.label}</span>
+                    <ChevronRight className="size-2.5 text-muted-foreground" />
+                  </RowBtn>
+                ))}
+              </Section>
+            )}
+            {objLayouts.length > 0 && (
+              <Section title="LAYOUTS" count={objLayouts.length}>
+                {objLayouts.map(l => (
+                  <RowBtn key={l.id} onClick={() => { const n = nodeMap.get(l.id); if (n) onNodeSelect(n); }}>
+                    <div className="size-1.5 shrink-0 rounded-full" style={{ background: COLOR.layout }} />
+                    <span className="flex-1 text-sm text-foreground">{l.label}</span>
+                    <span className="text-xs text-muted-foreground">{l.layoutType}</span>
+                  </RowBtn>
+                ))}
+              </Section>
+            )}
+          </>
+        )}
+        {node.type === "field" && fieldDef && (
+          <>
+            <div className="mb-5 grid grid-cols-2 gap-3">
+              {[["Field Type", fieldDef.fieldType], ["Required", fieldDef.required ? "Yes" : "No"], ["Unique", "No"], ["Indexed", fieldDef.required ? "Yes" : "No"]].map(([k,v]) => (
+                <div key={k}>
+                  <div className="mb-0.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">{k}</div>
+                  <div className="text-sm text-foreground">{v}</div>
+                </div>
+              ))}
+            </div>
+            <Section title="PARENT OBJECT">
+              {parentNode && <RowBtn onClick={() => onNodeSelect(parentNode)}>
+                <div className="size-2 shrink-0 rounded-full border-[1.5px] bg-transparent" style={{ borderColor: COLOR.objectBright }} />
+                <span className="flex-1 text-sm text-foreground">{parentNode.label}</span>
+                <ChevronRight className="size-2.5 text-muted-foreground" />
+              </RowBtn>}
+            </Section>
+            {fieldDef.relatedObjectId && fieldDef.relatedObjectId !== fieldDef.parentId && (
+              <Section title="RELATED OBJECT">
+                {(() => { const rel = nodeMap.get(fieldDef.relatedObjectId!); return rel ? (
+                  <RowBtn onClick={() => onNodeSelect(rel)}>
+                    <div className="size-2 shrink-0 rounded-full border-[1.5px] bg-transparent" style={{ borderColor: COLOR.objectBright }} />
+                    <span className="flex-1 text-sm" style={{ color: COLOR.objectBright }}>{rel.label}</span>
+                    <ChevronRight className="size-2.5 text-muted-foreground" />
+                  </RowBtn>
+                ) : null; })()}
+              </Section>
+            )}
+            {fieldLayouts.length > 0 && (
+              <Section title="USED IN LAYOUTS" count={fieldLayouts.length}>
+                {fieldLayouts.map(l => (
+                  <RowBtn key={l.id} onClick={() => { const n = nodeMap.get(l.id); if (n) onNodeSelect(n); }}>
+                    <div className="size-1.5 shrink-0 rounded-full" style={{ background: COLOR.layout }} />
+                    <span className="flex-1 text-sm text-foreground">{l.label}</span>
+                    <span className="text-xs text-muted-foreground">{l.layoutType}</span>
+                  </RowBtn>
+                ))}
+              </Section>
+            )}
+          </>
+        )}
+        {node.type === "layout" && layoutDef && (
+          <>
+            <div className="mb-5 grid grid-cols-2 gap-3">
+              {[["Layout Type", layoutDef.layoutType], ["Status", "Published"], ["Object", parentNode?.label ?? ""], ["Last Updated", "Jul 18, 2026"]].map(([k,v]) => (
+                <div key={k}>
+                  <div className="mb-0.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">{k}</div>
+                  <div className="text-sm text-foreground">{v}</div>
+                </div>
+              ))}
+            </div>
+            <Section title="RELATED OBJECT">
+              {parentNode && <RowBtn onClick={() => onNodeSelect(parentNode)}>
+                <div className="size-2 shrink-0 rounded-full border-[1.5px] bg-transparent" style={{ borderColor: COLOR.objectBright }} />
+                <span className="flex-1 text-sm text-foreground">{parentNode.label}</span>
+                <ChevronRight className="size-2.5 text-muted-foreground" />
+              </RowBtn>}
+            </Section>
+            {layoutFields.length > 0 && (
+              <Section title="FIELDS USED" count={layoutFields.length}>
+                {layoutFields.map(f => (
+                  <RowBtn key={f.id} onClick={() => { const n = nodeMap.get(f.id); if (n) onNodeSelect(n); }}>
+                    <div className="size-1.5 shrink-0 rounded-full" style={{ background: COLOR.field }} />
+                    <span className="flex-1 text-sm text-foreground">{f.label}</span>
+                    <span className="text-xs text-muted-foreground">{f.fieldType}</span>
+                  </RowBtn>
+                ))}
+              </Section>
+            )}
+            <button
+              type="button"
+              className="mt-2 w-full"
+              style={{
+                width: "100%", marginTop: 8, padding: "8px 12px", borderRadius: 8, cursor: "pointer",
+                background: "transparent", border: `1px solid ${COLOR.layout}55`, color: COLOR.layoutBright,
+                fontSize: 13, fontFamily: "inherit",
+              }}
+            >
+              Open Layout Configuration
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function CtrlBtn({ onClick, title, children }: {
+  onClick: () => void; title?: string; children: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      title={title}
+      onClick={onClick}
+      style={{
+        display: "flex", alignItems: "center", justifyContent: "center",
+        width: 32, height: 32, borderRadius: 8, cursor: "pointer",
+        background: "var(--app-shell-bg-panel)", border: "1px solid var(--app-border)",
+        backdropFilter: "blur(8px)", color: "var(--app-text-primary)", fontFamily: "inherit",
+      }}
+    >
+      {children}
+    </button>
+  );
+}
+
+function CanvasControls({ onZoomIn, onZoomOut, onFocusSelected, hasSelection }: {
+  onZoomIn: () => void; onZoomOut: () => void;
+  onFocusSelected: () => void; hasSelection: boolean;
+}) {
+  return (
+    <div className="absolute z-20 flex flex-col items-center gap-1.5"
+      style={{ bottom: CHROME_INSET, right: CHROME_INSET }}>
+      {hasSelection && <CtrlBtn onClick={onFocusSelected} title="Focus Selected"><Target size={14} /></CtrlBtn>}
+      <CtrlBtn onClick={onZoomIn}  title="Zoom In"><Plus size={14} /></CtrlBtn>
+      <CtrlBtn onClick={onZoomOut} title="Zoom Out"><Minus size={14} /></CtrlBtn>
+    </div>
+  );
+}
+
+function MiniMap({ nodes, selectedId, visibility }: {
+  nodes: GNode[]; selectedId: string | null;
+  visibility: { objects: boolean; fields: boolean; layouts: boolean };
+}) {
+  const COLOR = useGraphColors();
+  const pad = 120;
+  const xs = nodes.map(n => n.x), ys = nodes.map(n => n.y);
+  const [wxMin, wxMax] = [Math.min(...xs) - pad, Math.max(...xs) + pad];
+  const [wyMin, wyMax] = [Math.min(...ys) - pad, Math.max(...ys) + pad];
+  const ww = wxMax - wxMin, wh = wyMax - wyMin;
+  /* Match Explore panel width (w-48 = 192px) */
+  const mmW = 192, mmH = 100;
+  const sc = Math.min(mmW / ww, mmH / wh);
+  const ox = (mmW - ww * sc) / 2, oy = (mmH - wh * sc) / 2;
+  const toMM = (x: number, y: number) => ({ x: ox + (x - wxMin) * sc, y: oy + (y - wyMin) * sc });
+  return (
+    <div className="absolute z-20 overflow-hidden flex items-center justify-center"
+      style={{
+        bottom: CHROME_INSET, left: CHROME_INSET, width: mmW, height: mmH, borderRadius: 16,
+        background: PANEL_OVERLAY_BG, border: "1px solid var(--app-border)",
+        backdropFilter: "blur(16px)", WebkitBackdropFilter: "blur(16px)",
+        boxShadow: "var(--app-shell-shadow)",
+        pointerEvents: "auto",
+      }}>
+      <svg width={mmW} height={mmH} style={{ display: "block" }}>
+        {nodes.map(n => {
+          const vis = n.type === "object" ? visibility.objects : n.type === "field" ? visibility.fields : visibility.layouts;
+          if (!vis) return null;
+          const { x, y } = toMM(n.x, n.y);
+          const r    = n.type === "object" ? 2.5 : n.type === "layout" ? 1.5 : 0.8;
+          const color= n.type === "object" ? COLOR.object : n.type === "layout" ? COLOR.layout : COLOR.field;
+          const isSel = n.id === selectedId;
+          return <circle key={n.id} cx={x} cy={y} r={isSel ? r * 2.5 : r} fill={isSel ? "#44CCFF" : color} opacity={n.type === "object" ? 0.9 : 0.45} />;
+        })}
+      </svg>
+    </div>
+  );
+}
+
+function Tooltip({ node, x, y, nodes, edges }: { node: GNode; x: number; y: number; nodes: GNode[]; edges: GEdge[] }) {
+  const COLOR = useGraphColors();
+  const parent = node.parentId ? nodes.find(n => n.id === node.parentId) : null;
+  const fieldCount  = node.type === "object" ? FIELDS.filter(f => f.parentId === node.id).length : 0;
+  const layoutCount = node.type === "object" ? LAYOUTS.filter(l => l.parentId === node.id).length : 0;
+  const relCount    = node.type === "object" ? new Set(edges.filter(e => e.type === "obj-obj" && (e.from === node.id || e.to === node.id)).map(e => e.from === node.id ? e.to : e.from)).size : 0;
+  return (
+    <div
+      className="pointer-events-none absolute z-50 max-w-[220px] px-3 py-2"
+      style={{
+        left: x, top: y, borderRadius: 10,
+        background: "var(--app-shell-bg-floating-soft)", border: "1px solid var(--app-border)",
+        backdropFilter: "blur(12px)", boxShadow: "var(--app-shell-shadow)",
+      }}
+    >
+      <div className="text-sm font-medium" style={{ color: "var(--app-text-primary)" }}>{node.label}</div>
+      <div className="text-xs font-medium uppercase tracking-wide" style={{ color: node.type === "object" ? COLOR.objectBright : node.type === "field" ? COLOR.fieldLookup : COLOR.layoutBright }}>{node.type.toUpperCase()}</div>
+      {node.type === "object" && <div className="text-xs" style={{ color: "var(--app-text-muted)" }}>{fieldCount} Fields · {relCount} Relationships · {layoutCount} Layouts</div>}
+      {node.type === "field"  && <div className="text-xs" style={{ color: "var(--app-text-muted)" }}>{node.fieldType} {parent ? `· ${parent.label}` : ""}</div>}
+      {node.type === "layout" && <div className="text-xs" style={{ color: "var(--app-text-muted)" }}>{node.layoutType} {parent ? `· ${parent.label}` : ""}</div>}
+    </div>
+  );
+}
+
+// ─── MAIN APP ──────────────────────────────────────────────────────────────────
+const SCALE = 1 / 14;
+const CX = 2000, CY = 1500;
+/** Nominal overview orbit — locked so landing zoom is stable across reloads & screen sizes. */
+const NOMINAL_ORBIT_DIST = 360;
+const NOMINAL_REF_VIEW_H = 720;
+const NOMINAL_ORBIT_MIN = 300;
+const NOMINAL_ORBIT_MAX = 480;
+/** Left Explore panel width (w-48) — overlays the graph; does not inset the canvas. */
+const CHROME_INSET = 20;
+const HEADER_H = 52;
+/** Right object properties panel width when a node is selected. */
+const PROPS_PANEL_CHROME_PX = 400;
+/** Fallback orbit radius before the first overview frame. */
+const DEFAULT_ORBIT_DIST = NOMINAL_ORBIT_DIST;
+/** Auto-rotate angular step per frame (≈40% slower than original 0.0025). */
+const AUTO_ROTATE_STEP = 0.0015;
+/** Link particle travel speed (half of prior 0.006). */
+const LINK_PARTICLE_SPEED = 0.003;
+/** Shared frosted overlay fill so the graph reads through chrome gaps. */
+const PANEL_OVERLAY_BG = "color-mix(in srgb, var(--app-shell-bg-panel) 78%, transparent)";
+
+// Seeded LCG for deterministic z-spreads
+function lcgRand(seed: number) {
+  let s = seed;
+  return () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 0x100000000; };
+}
+
+/** Constant angular size across viewports: farther on taller screens, nearer on short ones. */
+function nominalOrbitDist(viewH: number) {
+  const scaled = NOMINAL_ORBIT_DIST * (Math.max(480, viewH) / NOMINAL_REF_VIEW_H);
+  return Math.min(NOMINAL_ORBIT_MAX, Math.max(NOMINAL_ORBIT_MIN, scaled));
+}
+
+function graphCentroid(nodes: { x?: number; y?: number; z?: number }[]) {
+  let cx = 0, cy = 0, cz = 0, n = 0;
+  nodes.forEach(node => {
+    if (!Number.isFinite(node.x) || !Number.isFinite(node.y) || !Number.isFinite(node.z)) return;
+    cx += node.x as number;
+    cy += node.y as number;
+    cz += node.z as number;
+    n += 1;
+  });
+  if (n === 0) return { x: 0, y: 0, z: 0 };
+  return { x: cx / n, y: cy / n, z: cz / n };
+}
+
+/** Frame the calm “nominal” overview used on landing + auto-rotate (not zoomToFit). */
+function applyNominalOverview(
+  fg: { cameraPosition: (pos: { x: number; y: number; z: number }, lookAt: { x: number; y: number; z: number }, ms: number) => void },
+  opts: {
+    nodes: { x?: number; y?: number; z?: number }[];
+    viewH: number;
+    rotCenterRef: { current: { x: number; y: number; z: number } };
+    rotAngleRef: { current: number };
+    orbitDistRef: { current: number };
+    durationMs?: number;
+  },
+) {
+  const look = graphCentroid(opts.nodes);
+  opts.rotCenterRef.current = look;
+  const dist = nominalOrbitDist(opts.viewH);
+  opts.orbitDistRef.current = dist;
+  const a = opts.rotAngleRef.current;
+  const elev = Math.max(40, dist * 0.13);
+  fg.cameraPosition(
+    { x: look.x + dist * Math.sin(a), y: look.y + elev, z: look.z + dist * Math.cos(a) },
+    look,
+    opts.durationMs ?? 0,
+  );
+}
+
+export default function App() {
+  const { resolvedTheme } = useTheme();
+  const [themeReady, setThemeReady] = useState(false);
+  useEffect(() => setThemeReady(true), []);
+  // Avoid black FOUC: before next-themes hydrates, trust the boot class from index.html / storage.
+  const bootTheme = useMemo((): "light" | "dark" => {
+    if (typeof document === "undefined") return "dark";
+    return document.documentElement.classList.contains("dark") ? "dark" : "light";
+  }, []);
+  const activeTheme = (themeReady ? (resolvedTheme ?? bootTheme) : bootTheme) as "light" | "dark";
+
+  useEffect(() => {
+    document.documentElement.style.backgroundColor = activeTheme === "light" ? "#E2E8F0" : "#000000";
+    document.documentElement.style.colorScheme = activeTheme === "light" ? "light" : "dark";
+  }, [activeTheme]);
+
+  const graphColors = useMemo(() => getGraphColors(activeTheme), [activeTheme]);
+  const graphBg = useMemo(() => getGraphBackground(activeTheme), [activeTheme]);
+  const labelStyle = useMemo(() => getGraphLabelStyle(activeTheme), [activeTheme]);
+
+  const { nodes, edges } = useMemo(buildGraph, []);
+  const nodeMap = useMemo(() => new Map(nodes.map(n => [n.id, n])), [nodes]);
+
+  // These are declared early so effects below can reference fullNodeMap
+  // (dynamicNodes state is declared below; the memos will re-run when it changes)
+  const [dynamicNodes,    setDynamicNodes]    = useState<DynNode[]>([]);
+  const [dynamicEdges,    setDynamicEdges]    = useState<GEdge[]>([]);
+  const [hiddenIds,       setHiddenIds]       = useState<Set<string>>(() => new Set());
+  const [nodePatches,     setNodePatches]     = useState<Record<string, Partial<GNode>>>({});
+
+  const dynNodeMap = useMemo<Map<string, GNode>>(() => {
+    const m = new Map<string, GNode>();
+    dynamicNodes.forEach(n => {
+      if (hiddenIds.has(n.id)) return;
+      const patch = nodePatches[n.id];
+      m.set(n.id, { ...(n as unknown as GNode), ...patch });
+    });
+    return m;
+  }, [dynamicNodes, hiddenIds, nodePatches]);
+
+  const fullNodeMap = useMemo<Map<string, GNode>>(() => {
+    const m = new Map<string, GNode>();
+    nodeMap.forEach((v, k) => {
+      if (hiddenIds.has(k)) return;
+      const patch = nodePatches[k];
+      m.set(k, patch ? { ...v, ...patch } : v);
+    });
+    dynNodeMap.forEach((v, k) => m.set(k, v));
+    return m;
+  }, [nodeMap, dynNodeMap, hiddenIds, nodePatches]);
+
+  const fgRef              = useRef<any>(null);
+  const containerRef       = useRef<HTMLDivElement>(null);
+  const nodeMeshesRef      = useRef<Map<string, THREE.Mesh>>(new Map());
+  const labelSpritesRef    = useRef<Map<string, THREE.Sprite>>(new Map());
+  const previewMeshesRef   = useRef<Map<string, THREE.Mesh>>(new Map());
+  const autoRotateRef      = useRef(true);
+  const rotAngleRef        = useRef(0);
+  const rotCenterRef       = useRef({ x: 0, y: 0, z: 0 });
+  const orbitDistRef       = useRef(DEFAULT_ORBIT_DIST);
+  const cameraAnimTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const zoomVelRef         = useRef(0);
+  const previewSpawnRef    = useRef<{ x: number; y: number; z: number } | null>(null);
+  const selectedIdRef      = useRef<string | null>(null);
+  const graphDataRef      = useRef<{ nodes: any[]; links: any[] }>({ nodes: [], links: [] });
+  const pendingFocusIdRef  = useRef<string | null>(null);
+  const starfieldRef       = useRef<THREE.Points | null>(null);
+
+  const [selectedId,    setSelectedId]    = useState<string | null>(null);
+  const [hoveredId,     setHoveredId]     = useState<string | null>(null);
+  const [mousePos,      setMousePos]      = useState({ x: 0, y: 0 });
+  const [searchQuery,   setSearchQuery]   = useState("");
+  const [searchFocused, setSearchFocused] = useState(false);
+  const [showGuide,     setShowGuide]     = useState(true);
+  const [visibility,    setVisibility]    = useState({ objects: true, fields: true, layouts: true });
+  const [dims,          setDims]          = useState({ w: window.innerWidth, h: window.innerHeight });
+  const [createMode, setCreateMode] = useState<CreateMode | null>(null);
+  const [editDraft, setEditDraft] = useState<WizardEditInitial | null>(null);
+  const [previewNodes,    setPreviewNodes]    = useState<PanelPreviewNode[]>([]);
+  const [previewEdges,    setPreviewEdges]    = useState<PanelPreviewEdge[]>([]);
+
+  const clearCameraAnimTimer = useCallback(() => {
+    if (cameraAnimTimerRef.current !== null) {
+      clearTimeout(cameraAnimTimerRef.current);
+      cameraAnimTimerRef.current = null;
+    }
+  }, []);
+
+  /** Keep auto-rotate orbit in sync with the current camera (distance + look-at + angle). */
+  const syncOrbitFromCamera = useCallback(() => {
+    const fg = fgRef.current;
+    if (!fg) return;
+    try {
+      const controls = fg.controls() as { target: { x: number; y: number; z: number } } | undefined;
+      const cam = fg.cameraPosition() as { x: number; y: number; z: number };
+      const look = controls?.target
+        ? { x: controls.target.x, y: controls.target.y, z: controls.target.z }
+        : rotCenterRef.current;
+      rotCenterRef.current = look;
+      const dx = cam.x - look.x;
+      const dz = cam.z - look.z;
+      const dist = Math.hypot(dx, cam.y - look.y, dz);
+      if (dist > 1) orbitDistRef.current = dist;
+      if (Math.hypot(dx, dz) > 1e-4) {
+        rotAngleRef.current = Math.atan2(dx, dz);
+      }
+    } catch { /* controls / camera may not be ready */ }
+  }, []);
+
+  const freezeGraphNodes = useCallback(() => {
+    graphDataRef.current.nodes.forEach((n: any) => {
+      if (typeof n.x === "number") {
+        n.fx = n.x;
+        n.fy = n.y;
+        n.fz = n.z;
+        n.vx = 0;
+        n.vy = 0;
+        n.vz = 0;
+      }
+    });
+  }, []);
+
+  const unfreezeGraphNodes = useCallback(() => {
+    graphDataRef.current.nodes.forEach((n: any) => {
+      delete n.fx;
+      delete n.fy;
+      delete n.fz;
+    });
+  }, []);
+
+  const setAmbientForce = useCallback((on: boolean) => {
+    const fg = fgRef.current;
+    if (!fg) return;
+    try {
+      fg.d3AlphaTarget(on ? 0.025 : 0);
+      if (on) fg.d3ReheatSimulation();
+    } catch { /* force graph may not be ready */ }
+  }, []);
+
+  const fitAllInView = useCallback((durationMs = 700, opts?: { restoreMotion?: boolean; resumeRotate?: boolean }) => {
+    const fg = fgRef.current;
+    if (!fg) return;
+    clearCameraAnimTimer();
+    const resumeRotate = opts?.resumeRotate ?? false;
+    if (resumeRotate) autoRotateRef.current = false;
+    const viewH = Math.max(1, (typeof window !== "undefined" ? window.innerHeight : 720) - HEADER_H);
+    const frame = (ms: number) => applyNominalOverview(fg, {
+      nodes: graphDataRef.current.nodes,
+      viewH,
+      rotCenterRef,
+      rotAngleRef,
+      orbitDistRef,
+      durationMs: ms,
+    });
+    frame(durationMs);
+    const settle = () => {
+      frame(0);
+      if (opts?.restoreMotion) {
+        unfreezeGraphNodes();
+        setAmbientForce(true);
+      }
+      if (resumeRotate) autoRotateRef.current = true;
+      cameraAnimTimerRef.current = null;
+    };
+    if (durationMs <= 0) settle();
+    else cameraAnimTimerRef.current = setTimeout(settle, durationMs + 48);
+  }, [clearCameraAnimTimer, unfreezeGraphNodes, setAmbientForce]);
+
+  useEffect(() => {
+    const onResize = () => setDims({ w: window.innerWidth, h: window.innerHeight });
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => setMousePos({ x: e.clientX, y: e.clientY });
+    window.addEventListener("mousemove", onMove);
+    return () => window.removeEventListener("mousemove", onMove);
+  }, []);
+
+  // ── Stop rotation on any canvas interaction; parallax wheel zoom ─────────────
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const onMouseDown = () => { autoRotateRef.current = false; };
+
+    // Only hijack wheel for graph zoom when the pointer is over the WebGL canvas.
+    // Nested UI (dialogs, drawers, sidebars, menus) must keep native mouse-wheel scroll.
+    const onWheel = (e: WheelEvent) => {
+      const overCanvas = e.composedPath().some(n => n instanceof HTMLCanvasElement);
+      if (!overCanvas) return;
+
+      e.preventDefault();
+      autoRotateRef.current = false;
+      const raw = e.deltaMode === 1 ? e.deltaY * 20 : e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY;
+      zoomVelRef.current += raw * 0.00055;
+      zoomVelRef.current = Math.max(-0.18, Math.min(0.18, zoomVelRef.current));
+    };
+
+    el.addEventListener("mousedown", onMouseDown);
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      el.removeEventListener("mousedown", onMouseDown);
+      el.removeEventListener("wheel", onWheel);
+    };
+  }, []);
+
+  useEffect(() => { selectedIdRef.current = selectedId; }, [selectedId]);
+
+  // ── Base graph data (stable — built once; force graph mutates positions in-place) ──
+  const baseGraphData = useMemo(() => {
+    const rng = lcgRand(91827);
+    const seeded = nodes.map(n => ({
+      ...n,
+      x: (n.x - CX) * SCALE,
+      y: (rng() - 0.5) * (n.type === "object" ? 20 : n.type === "field" ? 60 : 80),
+      z: (n.y - CY) * SCALE,
+    }));
+    let centroidX = 0;
+    let centroidZ = 0;
+    seeded.forEach(n => { centroidX += n.x; centroidZ += n.z; });
+    centroidX /= seeded.length;
+    centroidZ /= seeded.length;
+    return {
+      nodes: seeded.map(n => ({ ...n, x: n.x - centroidX, z: n.z - centroidZ })),
+      links: edges.map(e => ({ id: e.id, source: e.from, target: e.to, type: e.type })),
+    };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ── Full graph data: base + dynamic (created) + live preview nodes ─────────────────────────────
+  const graphData = useMemo(() => {
+    const rngP = lcgRand(55555);
+    const applyPatch = (n: any) => {
+      const patch = nodePatches[n.id];
+      return patch ? { ...n, ...patch } : n;
+    };
+    const pNodes = previewNodes.map(n => {
+      const np = n as PanelPreviewNode & { x3d?: number; y3d?: number; z3d?: number };
+      const x = np.x3d !== undefined ? np.x3d : (n.type === "object" ? 0 : (rngP() - 0.5) * 28);
+      const y = np.y3d !== undefined ? np.y3d : (n.type === "object" ? 8 : (rngP() - 0.5) * 16);
+      const z = np.z3d !== undefined ? np.z3d : (n.type === "object" ? 0 : (rngP() - 0.5) * 28);
+      return { ...n, ...pos3(x, y, z) };
+    });
+    const pLinks = previewEdges.map(e => ({ id: e.id, source: e.from, target: e.to, type: e.type }));
+    const dLinks = dynamicEdges
+      .filter(e => !hiddenIds.has(e.from) && !hiddenIds.has(e.to))
+      .map(e => ({ id: e.id, source: e.from, target: e.to, type: e.type }));
+    const baseNodes = baseGraphData.nodes
+      .filter((n: any) => !hiddenIds.has(n.id))
+      .map(applyPatch);
+    const baseLinks = baseGraphData.links.filter((l: any) => {
+      const s = typeof l.source === "object" ? l.source.id : l.source;
+      const t = typeof l.target === "object" ? l.target.id : l.target;
+      return !hiddenIds.has(s) && !hiddenIds.has(t);
+    });
+    const dyn = dynamicNodes.filter(n => !hiddenIds.has(n.id)).map(applyPatch);
+    // During create/edit wizard, show only the live preview cluster so the new object is obvious
+    if (createMode !== null && pNodes.length > 0) {
+      return { nodes: pNodes, links: pLinks };
+    }
+    if (dyn.length === 0 && previewNodes.length === 0 && hiddenIds.size === 0 && Object.keys(nodePatches).length === 0) {
+      return baseGraphData;
+    }
+    return {
+      nodes: [...baseNodes, ...dyn, ...pNodes],
+      links: [...baseLinks, ...dLinks, ...pLinks],
+    };
+  }, [baseGraphData, dynamicNodes, dynamicEdges, previewNodes, previewEdges, hiddenIds, nodePatches, createMode]);
+
+  useEffect(() => { graphDataRef.current = graphData; }, [graphData]);
+
+  /** Parallax camera fly — cool the sim so the cluster stays put while framing. */
+  const flyToClusterParallax = useCallback((nodeId: string, durationMs = 1100, opts?: { distMul?: number; lookYShift?: number }) => {
+    const fg = fgRef.current;
+    if (!fg) return;
+    clearCameraAnimTimer();
+    autoRotateRef.current = false;
+    freezeGraphNodes();
+    setAmbientForce(false);
+
+    const selNode = fullNodeMap.get(nodeId);
+    const focusObjId = selNode
+      ? (selNode.type === "object" ? selNode.id : (selNode.parentId ?? selNode.id))
+      : nodeId;
+
+    const cluster = graphDataRef.current.nodes.filter(
+      (n: any) => n.id === focusObjId || n.parentId === focusObjId || n.id === nodeId
+    );
+    if (cluster.length === 0) return;
+
+    let cx = 0, cy = 0, cz = 0;
+    let counted = 0;
+    cluster.forEach((n: any) => {
+      if (!Number.isFinite(n.x) || !Number.isFinite(n.y) || !Number.isFinite(n.z)) return;
+      cx += n.x; cy += n.y; cz += n.z;
+      counted += 1;
+    });
+    if (counted === 0) return;
+    cx /= counted; cy /= counted; cz /= counted;
+
+    let maxR = 28;
+    cluster.forEach((n: any) => {
+      if (!Number.isFinite(n.x)) return;
+      maxR = Math.max(maxR, Math.hypot(n.x - cx, n.y - cy, n.z - cz));
+    });
+
+    const distMul = opts?.distMul ?? 0.78;
+    const lookYShift = opts?.lookYShift ?? 0;
+    const dist = Math.max(95, Math.min(260, maxR * 2.85 + 55)) * distMul;
+    const cam = fg.cameraPosition();
+    const look = rotCenterRef.current;
+    let dx = cam.x - look.x, dy = cam.y - look.y, dz = cam.z - look.z;
+    let len = Math.hypot(dx, dy, dz);
+    if (len < 1e-3) {
+      dx = 0; dy = 0.25; dz = 1;
+      len = Math.hypot(dx, dy, dz);
+    }
+    const ux = dx / len, uz = dz / len;
+    const lookAt = { x: cx, y: cy + lookYShift, z: cz };
+    const to = {
+      x: lookAt.x + ux * dist,
+      y: lookAt.y + Math.max(22, dist * 0.18),
+      z: lookAt.z + uz * dist,
+    };
+
+    rotCenterRef.current = lookAt;
+    orbitDistRef.current = Math.hypot(to.x - lookAt.x, to.y - lookAt.y, to.z - lookAt.z);
+    fg.cameraPosition(to, lookAt, durationMs);
+    cameraAnimTimerRef.current = setTimeout(() => {
+      syncOrbitFromCamera();
+      cameraAnimTimerRef.current = null;
+    }, durationMs + 40);
+  }, [fullNodeMap, setAmbientForce, freezeGraphNodes, clearCameraAnimTimer, syncOrbitFromCamera]);
+
+  const releaseFocusMotion = useCallback(() => {
+    // Keep nodes frozen until the return-to-overview camera settles — prevents layout jumps.
+    setAmbientForce(false);
+  }, [setAmbientForce]);
+
+  // ── Connectivity ─────────────────────────────────────────────────────────────
+  const { direct } = useMemo(
+    () => getConnectivity(selectedId, [...edges, ...dynamicEdges], fullNodeMap),
+    [selectedId, edges, dynamicEdges, fullNodeMap]
+  );
+
+  // ── Node color helper ────────────────────────────────────────────────────────
+  const resolvedNodeColor = useCallback((n: GNode & { isPreview?: boolean }): string => {
+    if (n.isPreview) return n.type === "object" ? "#8B92FF" : n.type === "layout" ? "#F6C453" : "#5EDDB5";
+    if (n.id === selectedId) {
+      return n.type === "object" ? graphColors.objectBright : n.type === "field" ? graphColors.fieldLookup : graphColors.layoutBright;
+    }
+    if (n.id === hoveredId)  return n.type === "object" ? graphColors.objectBright : n.type === "field" ? graphColors.fieldLookup : graphColors.layoutBright;
+    if (selectedId) {
+      if (direct.has(n.id)) return baseNodeColor(graphColors, n);
+      return activeTheme === "light" ? "#CBD5E1" : "#111111";
+    }
+    return baseNodeColor(graphColors, n);
+  }, [selectedId, hoveredId, direct, graphColors, activeTheme]);
+
+  // ── Update solid-sphere materials when selection changes ─────────────────────
+  useEffect(() => {
+    nodeMeshesRef.current.forEach((mesh, id) => {
+      const n = fullNodeMap.get(id);
+      if (!n) return;
+      const mat = mesh.material as THREE.MeshStandardMaterial;
+      mat.color.set(new THREE.Color(resolvedNodeColor(n)));
+      mat.emissive.set(new THREE.Color(resolvedNodeColor(n)));
+    });
+  }, [selectedId, hoveredId, direct, fullNodeMap, resolvedNodeColor]);
+
+  // ── Node Three.js object — solid spheres + crisp labels ─────────────────────
+  const nodeThreeObj = useCallback((node: any) => {
+    const n = node as GNode & { isPreview?: boolean };
+    const isPreview = !!n.isPreview;
+    const color = baseNodeColor(graphColors, n);
+    const geo = SPHERE_GEO[n.type] ?? SPHERE_GEO.field;
+
+    const mat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(color),
+      roughness: 0.38,
+      metalness: 0.12,
+      emissive: new THREE.Color(color),
+      emissiveIntensity: isPreview ? 0.18 : 0.1,
+      transparent: isPreview,
+      opacity: isPreview ? 0.85 : 1,
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.renderOrder = 1;
+    (mesh as any).__baseNodeScale = 1;
+
+    if (isPreview) previewMeshesRef.current.set(n.id, mesh);
+    nodeMeshesRef.current.set(n.id, mesh);
+
+    const group = new THREE.Group();
+    group.add(mesh);
+
+    const fontSize = n.type === "object" ? 15 : 11;
+    const label = makeLabel(
+      n.label,
+      getGraphLabelColor(graphColors, n.type, activeTheme),
+      fontSize,
+      labelStyle,
+    );
+    const radius = n.type === "object" ? 6.2 : n.type === "field" ? 2.9 : 2.2;
+    label.position.set(0, -(radius + (n.type === "object" ? 4.5 : 3.6)), 0);
+    labelSpritesRef.current.set(n.id, label);
+    group.add(label);
+
+    return group;
+  }, [graphColors, activeTheme, labelStyle]);
+
+  // ── Node sphere color (updates reactively for the underlying mesh) ───────────
+  const nodeColorFn = useCallback((node: any) => resolvedNodeColor(node as GNode), [resolvedNodeColor]);
+
+  // ── Node val — theme sizing ──────────────────────────────────────────────────
+  const nodeValFn = useCallback((node: any) => {
+    const n = node as GNode & { isPreview?: boolean };
+    if (n.isPreview) return n.type === "object" ? 10 : n.type === "field" ? 2 : 1;
+    const sel = n.id === selectedId;
+    return n.type === "object" ? (sel ? 12 : 10) : n.type === "field" ? (sel ? 2.4 : 2) : (sel ? 1.3 : 1);
+  }, [selectedId]);
+
+  // Keep labels crisp (never inflate bitmaps) and type-colored
+  useEffect(() => {
+    labelSpritesRef.current.forEach((label, id) => {
+      const n = fullNodeMap.get(id);
+      if (!n) return;
+      const base = (label as any).__baseScale as { x: number; y: number } | undefined;
+      if (!base) return;
+      label.scale.set(base.x, base.y, 1);
+      (label.material as THREE.SpriteMaterial).opacity = 1;
+    });
+  }, [selectedId, fullNodeMap]);
+
+  // ── Node visibility — isolation mode when a node is selected ────────────────
+  const nodeVisibilityFn = useCallback((node: any) => {
+    const n = node as GNode;
+    if (selectedId) {
+      const selNode = fullNodeMap.get(selectedId);
+      if (selNode) {
+        const focusObjId = selNode.type === "object" ? selNode.id : (selNode.parentId ?? selNode.id);
+        return n.id === focusObjId || n.parentId === focusObjId;
+      }
+    }
+    if (n.type === "field"  && !visibility.fields)  return false;
+    if (n.type === "layout" && !visibility.layouts) return false;
+    if (n.type === "object" && !visibility.objects) return false;
+    return true;
+  }, [selectedId, fullNodeMap, visibility]);
+
+  // ── Link color ───────────────────────────────────────────────────────────────
+  const linkColorFn = useCallback((link: any) => {
+    const from = typeof link.source === "object" ? link.source?.id : link.source;
+    const to   = typeof link.target === "object" ? link.target?.id : link.target;
+    if (String(from).startsWith("__preview") || String(to).startsWith("__preview") || String(from).startsWith("__tpl_") || String(to).startsWith("__tpl_")) {
+      return `${graphColors.object}77`;
+    }
+    if (!selectedId) {
+      return link.type === "obj-obj" ? `${graphColors.object}AA` : link.type === "field-field" ? `${graphColors.field}77` : `${graphColors.layout}66`;
+    }
+    if (from === selectedId || to === selectedId) {
+      return link.type === "obj-obj" ? `${graphColors.objectBright}` : link.type === "obj-layout" ? `${graphColors.layoutBright}` : `${graphColors.fieldLookup}`;
+    }
+    if (direct.has(from) || direct.has(to)) return link.type === "obj-obj" ? `${graphColors.object}88` : `${graphColors.field}66`;
+    return activeTheme === "light" ? "#94A3B8" : "#2a2a2a";
+  }, [selectedId, direct, graphColors, activeTheme]);
+
+  // ── Link width ───────────────────────────────────────────────────────────────
+  const linkWidthFn = useCallback((link: any) => {
+    const from = typeof link.source === "object" ? link.source?.id : link.source;
+    const to   = typeof link.target === "object" ? link.target?.id : link.target;
+    if (String(from).startsWith("__preview") || String(to).startsWith("__preview") || String(from).startsWith("__tpl_") || String(to).startsWith("__tpl_")) return 0.6;
+    if (!selectedId) return link.type === "obj-obj" ? 1.2 : 0.35;
+    if (from === selectedId || to === selectedId) return link.type === "obj-obj" ? 1.6 : 0.7;
+    return 0.15;
+  }, [selectedId, direct]);
+
+  // ── Link visibility — isolation mode hides cross-cluster links ───────────────
+  const linkVisibilityFn = useCallback((link: any) => {
+    if (selectedId) {
+      const selNode = fullNodeMap.get(selectedId);
+      if (selNode) {
+        const focusObjId = selNode.type === "object" ? selNode.id : (selNode.parentId ?? selNode.id);
+        const from = typeof link.source === "object" ? link.source?.id : link.source;
+        const to   = typeof link.target === "object" ? link.target?.id : link.target;
+        const fromNode = fullNodeMap.get(from);
+        const toNode   = fullNodeMap.get(to);
+        const fromIn = fromNode && (fromNode.id === focusObjId || fromNode.parentId === focusObjId);
+        const toIn   = toNode   && (toNode.id   === focusObjId || toNode.parentId   === focusObjId);
+        return !!(fromIn && toIn);
+      }
+    }
+    if ((link.type === "obj-field" || link.type === "field-field") && !visibility.fields)  return false;
+    if (link.type === "obj-layout" && !visibility.layouts) return false;
+    return true;
+  }, [selectedId, fullNodeMap, visibility]);
+
+  // ── Particles ─────────────────────────────────────────────────────────────────
+  const linkParticlesFn = useCallback((link: any) => {
+    if (link.type === "obj-obj") return 4;
+    if (link.type === "obj-field" || link.type === "obj-layout") return selectedId ? 2 : 1;
+    const from = typeof link.source === "object" ? link.source?.id : link.source;
+    const to   = typeof link.target === "object" ? link.target?.id : link.target;
+    if (link.type === "field-field" && (from === selectedId || to === selectedId)) return 2;
+    return 0;
+  }, [selectedId]);
+
+  const linkParticleColorFn = useCallback((link: any) => {
+    const from = typeof link.source === "object" ? link.source?.id : link.source;
+    const to   = typeof link.target === "object" ? link.target?.id : link.target;
+    return (from === selectedId || to === selectedId) ? "#FFFFFF" : graphColors.objectBright;
+  }, [selectedId, graphColors]);
+
+  const linkParticleWidthFn = useCallback((_link: any) => 1.2, []);
+
+  // ── Stars + force tuning after engine initializes ────────────────────────────
+  const handleEngineStop = useCallback(() => {
+    const fg = fgRef.current;
+    if (!fg) return;
+
+    if ((fg as any).__sceneSetup) {
+      // Keep ForceAtlas-style simmer when nothing is focused
+      if (!selectedIdRef.current) setAmbientForce(true);
+      return;
+    }
+    (fg as any).__sceneSetup = true;
+
+    // Disable OrbitControls' built-in zoom — we handle it with parallax inertia
+    try {
+      const controls = fg.controls() as any;
+      if (controls) controls.enableZoom = false;
+    } catch (_) { /* controls may not be ready yet — safe to ignore */ }
+
+    const scene = fg.scene() as THREE.Scene;
+    if (!(fg as any).__lightsAdded) {
+      (fg as any).__lightsAdded = true;
+      scene.add(new THREE.AmbientLight(0xffffff, 0.65));
+      const key = new THREE.DirectionalLight(0xffffff, 0.9);
+      key.position.set(60, 120, 80);
+      scene.add(key);
+      const fill = new THREE.DirectionalLight(0xa5b4fc, 0.35);
+      fill.position.set(-80, 40, -60);
+      scene.add(fill);
+    }
+
+    // 3D star field
+    const count = 12000;
+    const pos = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      const r = 600 + Math.random() * 1400;
+      const theta = Math.random() * Math.PI * 2;
+      const phi = Math.acos(2 * Math.random() - 1);
+      pos[i*3]   = r * Math.sin(phi) * Math.cos(theta);
+      pos[i*3+1] = r * Math.sin(phi) * Math.sin(theta);
+      pos[i*3+2] = r * Math.cos(phi);
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+    const isLight = !document.documentElement.classList.contains("dark");
+    const opacity = isLight ? 0 : 0.65;
+    const size = isLight ? 0 : 0.7;
+    const starMat = new THREE.PointsMaterial({
+      color: 0xffffff, size, sizeAttenuation: true, transparent: true, opacity,
+    });
+    const stars = new THREE.Points(geo, starMat);
+    stars.visible = opacity > 0 && size > 0;
+    starfieldRef.current = stars;
+    scene.add(stars);
+
+    // Tune d3-force for ForceAtlas-like semantic clustering
+    const link = fg.d3Force("link");
+    if (link) link.distance((l: any) => {
+      switch (l.type) {
+        case "obj-obj":    return 110;
+        case "obj-field":  return 60;
+        case "obj-layout": return 65;
+        case "field-field":return 90;
+        default:           return 70;
+      }
+    });
+    const charge = fg.d3Force("charge");
+    if (charge) charge.strength(-260);
+
+    // Frame nominal overview once — fixed distance (stable across reloads); no zoomToFit jitter
+    autoRotateRef.current = false;
+    const viewH = Math.max(1, window.innerHeight - HEADER_H);
+    applyNominalOverview(fg, {
+      nodes: graphDataRef.current.nodes,
+      viewH,
+      rotCenterRef,
+      rotAngleRef,
+      orbitDistRef,
+      durationMs: 0,
+    });
+    setTimeout(() => {
+      // Re-center on settled layout centroid at the same nominal distance
+      if (selectedIdRef.current) return;
+      applyNominalOverview(fg, {
+        nodes: graphDataRef.current.nodes,
+        viewH: Math.max(1, window.innerHeight - HEADER_H),
+        rotCenterRef,
+        rotAngleRef,
+        orbitDistRef,
+        durationMs: 500,
+      });
+      autoRotateRef.current = true;
+      setAmbientForce(true);
+    }, 900);
+  }, [setAmbientForce]);
+
+  // ── Sync graph canvas + starfield + labels when theme changes ────────────────
+  useLayoutEffect(() => {
+    const isLight = activeTheme === "light";
+    const fg = fgRef.current;
+    if (fg) {
+      try {
+        const renderer = fg.renderer();
+        if (renderer) renderer.setClearColor(new THREE.Color(graphBg));
+      } catch { /* renderer may not be ready */ }
+    }
+    const sf = starfieldRef.current;
+    if (sf) {
+      const mat = sf.material as THREE.PointsMaterial;
+      mat.opacity = isLight ? 0 : 0.65;
+      mat.size = isLight ? 0 : 0.7;
+      sf.visible = !isLight;
+      mat.needsUpdate = true;
+    }
+    nodeMeshesRef.current.forEach((mesh, id) => {
+      const n = fullNodeMap.get(id);
+      if (!n) return;
+      const col = resolvedNodeColor(n);
+      const mat = mesh.material as THREE.MeshStandardMaterial;
+      mat.color.set(new THREE.Color(col));
+      mat.emissive.set(new THREE.Color(col));
+    });
+    labelSpritesRef.current.forEach((oldLabel, id) => {
+      const n = fullNodeMap.get(id);
+      if (!n || !oldLabel.parent) return;
+      const fontSize = n.type === "object" ? 15 : 11;
+      const neu = makeLabel(
+        n.label,
+        getGraphLabelColor(graphColors, n.type, activeTheme),
+        fontSize,
+        labelStyle,
+      );
+      neu.position.copy(oldLabel.position);
+      oldLabel.parent.add(neu);
+      oldLabel.parent.remove(oldLabel);
+      const map = (oldLabel.material as THREE.SpriteMaterial).map;
+      (oldLabel.material as THREE.SpriteMaterial).dispose();
+      map?.dispose();
+      labelSpritesRef.current.set(id, neu);
+    });
+  }, [activeTheme, graphBg, graphColors, labelStyle, fullNodeMap, resolvedNodeColor]);
+
+  // ── Sync preview mesh map with current preview node ids ────────────────────
+  useEffect(() => {
+    const currentIds = new Set(previewNodes.map(n => n.id));
+    previewMeshesRef.current.forEach((_, id) => {
+      if (!currentIds.has(id)) previewMeshesRef.current.delete(id);
+    });
+  }, [previewNodes]);
+
+  // Gentle reheat when preview nodes enter so they join the ForceAtlas motion
+  useEffect(() => {
+    if (previewNodes.length === 0) return;
+    const t = setTimeout(() => {
+      unfreezeGraphNodes();
+      setAmbientForce(true);
+    }, 60);
+    return () => clearTimeout(t);
+  }, [previewNodes.length, unfreezeGraphNodes, setAmbientForce]);
+
+  // Frame the live preview cluster so the object/fields are visible behind the wizard
+  useEffect(() => {
+    if (createMode === null || previewNodes.length === 0) return;
+    const obj = previewNodes.find(n => n.type === "object");
+    if (!obj) return;
+    autoRotateRef.current = false;
+    const t = setTimeout(() => {
+      flyToClusterParallax(obj.id, 700, { distMul: 1.25, lookYShift: -6 });
+    }, 140);
+    return () => clearTimeout(t);
+  }, [createMode, previewNodes.length, flyToClusterParallax]);
+
+  // ── Animation loop: auto-rotation + parallax zoom + preview pulse ────────────
+  useEffect(() => {
+    let raf: number;
+    const MIN_DIST = 40, MAX_DIST = 1800;
+
+    const tick = () => {
+      const fg = fgRef.current;
+
+      // Auto-rotation — orbits at the calm overview distance set on landing / fit
+      if (autoRotateRef.current && fg) {
+        rotAngleRef.current += AUTO_ROTATE_STEP;
+        const a = rotAngleRef.current;
+        const c = rotCenterRef.current;
+        const dist = orbitDistRef.current;
+        const elev = Math.max(40, dist * 0.13);
+        fg.cameraPosition(
+          { x: c.x + dist * Math.sin(a), y: c.y + elev, z: c.z + dist * Math.cos(a) },
+          { x: c.x, y: c.y, z: c.z },
+          0
+        );
+      }
+
+      // Parallax zoom — scale camera distance relative to orbit center
+      if (Math.abs(zoomVelRef.current) > 0.0001 && fg) {
+        const look = rotCenterRef.current;
+        const p = fg.cameraPosition();
+        const dx = p.x - look.x;
+        const dy = p.y - look.y;
+        const dz = p.z - look.z;
+        const dist = Math.hypot(dx, dy, dz);
+        if (dist > 1e-4) {
+          const newDist = Math.max(MIN_DIST, Math.min(MAX_DIST, dist * (1 + zoomVelRef.current)));
+          const sc = newDist / dist;
+          orbitDistRef.current = newDist;
+          fg.cameraPosition(
+            { x: look.x + dx * sc, y: look.y + dy * sc, z: look.z + dz * sc },
+            { x: look.x, y: look.y, z: look.z },
+            0,
+          );
+        }
+        zoomVelRef.current *= 0.72;
+        if (Math.abs(zoomVelRef.current) < 0.0001) zoomVelRef.current = 0;
+      }
+
+      // Pulse preview meshes
+      if (previewMeshesRef.current.size > 0) {
+        const pulse = 0.92 + 0.08 * Math.sin(Date.now() * 0.0028);
+        previewMeshesRef.current.forEach(mesh => {
+          mesh.scale.set(pulse, pulse, pulse);
+        });
+      }
+
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, []);
+
+  // ── Interaction handlers ──────────────────────────────────────────────────────
+  const handleNodeClick = useCallback((node: any) => {
+    autoRotateRef.current = false;
+    const n = node as GNode;
+    const isDeselect = selectedId === n.id;
+    setShowGuide(false);
+    if (isDeselect) {
+      setSelectedId(null);
+      releaseFocusMotion();
+      fitAllInView(700, { restoreMotion: true, resumeRotate: true });
+      return;
+    }
+    setSelectedId(n.id);
+    // Wait a frame so isolation visibility updates, then parallax-frame the cluster
+    clearCameraAnimTimer();
+    cameraAnimTimerRef.current = setTimeout(() => {
+      flyToClusterParallax(n.id, 900, { distMul: 0.72 });
+    }, 50);
+  }, [selectedId, flyToClusterParallax, releaseFocusMotion, fitAllInView, clearCameraAnimTimer]);
+
+  const handleNodeHover = useCallback((node: any | null) => {
+    setHoveredId(node ? node.id : null);
+  }, []);
+
+  const handleBgClick = useCallback(() => {
+    if (!selectedIdRef.current) return;
+    setSelectedId(null);
+    releaseFocusMotion();
+    fitAllInView(700, { restoreMotion: true, resumeRotate: true });
+  }, [releaseFocusMotion, fitAllInView]);
+
+  // ── Create panel callbacks ────────────────────────────────────────────────────
+  const handlePanelClose = useCallback(() => {
+    setCreateMode(null);
+    setEditDraft(null);
+    setPreviewNodes([]);
+    setPreviewEdges([]);
+    previewSpawnRef.current = null;
+  }, []);
+
+  const handleEditObject = useCallback((objectId: string) => {
+    const obj = fullNodeMap.get(objectId);
+    if (!obj || obj.type !== "object") return;
+    const objFields = Array.from(fullNodeMap.values())
+      .filter(n => n.parentId === objectId && n.type === "field");
+    const primaryIdx = Math.max(0, objFields.findIndex(f => f.isPrimary));
+    const fields = objFields.map((f, i) => ({
+      id: f.id,
+      label: f.label,
+      fieldType: f.fieldType ?? "Text",
+      required: Boolean(f.required),
+      starred: Boolean(f.starred),
+      tracked: Boolean(f.tracked),
+      isPrimary: f.isPrimary ?? i === primaryIdx,
+      relatedObjectId: f.relatedObjectId,
+    }));
+    setEditDraft({
+      editId: objectId,
+      name: obj.objectApiName ?? slugObjectName(obj.label),
+      title: obj.label,
+      description: obj.description ?? "",
+      objectType: obj.objectType,
+      fields,
+      objectSettings: obj.objectSettings,
+    });
+    setSelectedId(null);
+    releaseFocusMotion();
+    setCreateMode("manual");
+    autoRotateRef.current = false;
+  }, [fullNodeMap, releaseFocusMotion]);
+
+  const handleObjectCreated = useCallback((obj: any) => {
+    // ── Edit existing object (update details + replace fields) ───────────────
+    if (obj.editId) {
+      const oid = obj.editId as string;
+      const patch = {
+        label: (obj.title as string) || (obj.name as string),
+        description: obj.description as string | undefined,
+        objectType: obj.objectType as string | undefined,
+        lifecycleStatus: "Deployed" as const,
+        objectSettings: obj.objectSettings as ObjectSettings | undefined,
+      };
+      setNodePatches(prev => ({ ...prev, [oid]: { ...prev[oid], ...patch } }));
+
+      const oldFieldIds = Array.from(fullNodeMap.values())
+        .filter(n => n.parentId === oid && n.type === "field")
+        .map(n => n.id);
+      const oldFieldSet = new Set(oldFieldIds);
+
+      setHiddenIds(prev => {
+        const next = new Set(prev);
+        oldFieldIds.forEach(id => next.add(id));
+        return next;
+      });
+
+      const parentLive = graphDataRef.current.nodes.find((n: any) => n.id === oid);
+      const ox = parentLive?.x ?? 0, oy = parentLive?.y ?? 0, oz = parentLive?.z ?? 0;
+      const fields: any[] = obj.fields ?? [];
+      const newFieldNodes: DynNode[] = fields.map((f: any, i: number) => {
+        const fid = `${oid}_edit_f${Date.now()}_${i}`;
+        const pos = childOrbit(ox, oy, oz, i, Math.max(fields.length, 1), 18);
+        return {
+          id: fid, type: "field" as const, label: f.label, ...pos, parentId: oid,
+          fieldType: f.fieldType ?? f.type, required: f.required,
+          starred: Boolean(f.starred), tracked: Boolean(f.tracked), isPrimary: Boolean(f.isPrimary),
+          relatedObjectId: f.relatedObjectId,
+        };
+      });
+      const newFieldEdges: GEdge[] = newFieldNodes.map(fn => ({
+        id: `e_${fn.id}`, from: oid, to: fn.id, type: "obj-field" as EdgeType,
+      }));
+      appendRelationshipEdges(oid, fields, newFieldEdges);
+
+      setDynamicNodes(prev => [
+        ...prev
+          .filter(n => !(n.parentId === oid && n.type === "field") && !oldFieldSet.has(n.id))
+          .map(n => (n.id === oid ? { ...n, ...patch } : n)),
+        ...newFieldNodes,
+      ]);
+      setDynamicEdges(prev => [
+        ...prev.filter(e =>
+          !oldFieldSet.has(e.from) && !oldFieldSet.has(e.to)
+          && !(e.type === "obj-obj" && e.from === oid),
+        ),
+        ...newFieldEdges,
+      ]);
+
+      previewSpawnRef.current = null;
+      setPreviewNodes([]);
+      setPreviewEdges([]);
+      // Keep editDraft until wizard onClose so the wizard is not remounted mid-success
+
+      autoRotateRef.current = false;
+      setSelectedId(oid);
+      setShowGuide(false);
+      pendingFocusIdRef.current = oid;
+      setTimeout(() => {
+        const ids = new Set([oid, ...newFieldNodes.map(n => n.id)]);
+        graphDataRef.current.nodes.forEach((n: any) => {
+          if (!ids.has(n.id) || !Number.isFinite(n.x)) return;
+          n.fx = n.x;
+          n.fy = n.y;
+          n.fz = n.z;
+        });
+        setAmbientForce(false);
+        flyToClusterParallax(oid, 900);
+      }, 80);
+      return;
+    }
+
+    const ts = Date.now();
+    const newDynNodes: DynNode[] = [];
+    const newDynEdges: GEdge[] = [];
+    let firstObjId = `created_${ts}`;
+
+    const previewLive = (graphDataRef.current.nodes as any[]).filter((n: any) => n.isPreview);
+    const previewObjects = previewLive.filter((n: any) => n.type === "object");
+    const previewByParent = (parentPreviewId: string | undefined, type: NodeType) =>
+      previewLive.filter((n: any) => n.type === type && n.parentId === parentPreviewId);
+
+    const livePos = (node: any | undefined, fallback: { x: number; y: number; z: number }) => {
+      if (node && Number.isFinite(node.x) && Number.isFinite(node.y) && Number.isFinite(node.z)) {
+        return pos3(node.x, node.y, node.z);
+      }
+      return pos3(fallback.x, fallback.y, fallback.z);
+    };
+
+    const appendChildren = (
+      oid: string,
+      origin: { x: number; y: number; z: number },
+      fields: any[],
+      layouts: any[],
+      fieldPreview: any[],
+      layoutPreview: any[],
+    ) => {
+      fields.forEach((f: any, i: number) => {
+        const fid = `${oid}_f${i}`;
+        const pos = livePos(fieldPreview[i], childOrbit(origin.x, origin.y, origin.z, i, Math.max(fields.length, 1), 18));
+        newDynNodes.push({
+          id: fid, type: "field", label: f.label, ...pos, parentId: oid,
+          fieldType: f.fieldType ?? f.type, required: f.required,
+          starred: Boolean(f.starred), tracked: Boolean(f.tracked), isPrimary: Boolean(f.isPrimary),
+          relatedObjectId: f.relatedObjectId,
+        });
+        newDynEdges.push({ id: `${oid}_e${i}`, from: oid, to: fid, type: "obj-field" });
+      });
+      appendRelationshipEdges(oid, fields, newDynEdges);
+      layouts.forEach((l: any, i: number) => {
+        const lid = `${oid}_l${i}`;
+        const pos = livePos(
+          layoutPreview[i],
+          childOrbit(origin.x, origin.y, origin.z, fields.length + i, Math.max(fields.length + layouts.length, 1), 22),
+        );
+        newDynNodes.push({
+          id: lid, type: "layout", label: l.label, ...pos, parentId: oid,
+          layoutType: l.layoutType ?? l.type,
+        });
+        newDynEdges.push({ id: `${oid}_le${i}`, from: oid, to: lid, type: "obj-layout" });
+      });
+    };
+
+    if (obj.isTemplate && Array.isArray(obj.objects)) {
+      const nameToId: Record<string, string> = {};
+      obj.objects.forEach((o: any, oi: number) => {
+        const oid = `created_${ts}_${oi}`;
+        if (oi === 0) firstObjId = oid;
+        const pObj = previewObjects[oi];
+        const origin = livePos(pObj, pos3(o.x3d ?? 0, o.y3d ?? 8, o.z3d ?? 0));
+        nameToId[o.name] = oid;
+        newDynNodes.push({
+          id: oid, type: "object", label: o.name, ...origin,
+          description: o.description,
+          objectType: o.objectType ?? "Normal",
+          lifecycleStatus: "Deployed",
+        });
+        appendChildren(
+          oid, origin, o.fields ?? [], o.layouts ?? [],
+          previewByParent(pObj?.id, "field"),
+          previewByParent(pObj?.id, "layout"),
+        );
+      });
+      (obj.objEdges ?? []).forEach((e: any, i: number) => {
+        const fromId = nameToId[e.from], toId = nameToId[e.to];
+        if (fromId && toId) newDynEdges.push({ id: `tpl_oo_${ts}_${i}`, from: fromId, to: toId, type: "obj-obj" as EdgeType });
+      });
+    } else {
+      const pObj = previewObjects[0];
+      const origin = livePos(pObj, pos3(0, 16, 0));
+      newDynNodes.push({
+        id: firstObjId, type: "object", label: obj.title ?? obj.name, ...origin,
+        objectApiName: obj.name, description: obj.description, objectType: obj.objectType,
+        lifecycleStatus: "Deployed",
+        objectSettings: obj.objectSettings as ObjectSettings | undefined,
+      });
+      appendChildren(
+        firstObjId, origin, obj.fields ?? [], obj.layouts ?? [],
+        previewByParent(pObj?.id, "field"),
+        previewByParent(pObj?.id, "layout"),
+      );
+    }
+
+    // Drop preview, add real nodes with the same visual style as the base graph
+    previewSpawnRef.current = null;
+    setPreviewNodes([]);
+    setPreviewEdges([]);
+    setDynamicNodes(prev => [...prev, ...newDynNodes]);
+    setDynamicEdges(prev => [...prev, ...newDynEdges]);
+
+    const flyTargetId = firstObjId;
+    autoRotateRef.current = false;
+    // Select immediately so properties panel is ready when the wizard closes
+    setSelectedId(flyTargetId);
+    setShowGuide(false);
+    pendingFocusIdRef.current = flyTargetId;
+
+    // Freeze new cluster at spawn so it stays visible while the camera frames it
+    setTimeout(() => {
+      const ids = new Set(newDynNodes.map(n => n.id));
+      graphDataRef.current.nodes.forEach((n: any) => {
+        if (!ids.has(n.id) || !Number.isFinite(n.x)) return;
+        n.fx = n.x;
+        n.fy = n.y;
+        n.fz = n.z;
+        n.vx = 0;
+        n.vy = 0;
+        n.vz = 0;
+      });
+      setAmbientForce(false);
+      flyToClusterParallax(flyTargetId, 900, { distMul: 1.05 });
+    }, 80);
+  }, [unfreezeGraphNodes, setAmbientForce, fullNodeMap, flyToClusterParallax]);
+
+  const handleDeleteObject = useCallback((objectId: string) => {
+    const childIds = Array.from(fullNodeMap.values())
+      .filter(n => n.parentId === objectId)
+      .map(n => n.id);
+    const remove = new Set([objectId, ...childIds]);
+    setHiddenIds(prev => {
+      const next = new Set(prev);
+      remove.forEach(id => next.add(id));
+      return next;
+    });
+    setDynamicNodes(prev => prev.filter(n => !remove.has(n.id)));
+    setDynamicEdges(prev => prev.filter(e => !remove.has(e.from) && !remove.has(e.to)));
+    setSelectedId(null);
+    releaseFocusMotion();
+    autoRotateRef.current = true;
+    fitAllInView(700, { restoreMotion: true, resumeRotate: true });
+  }, [fullNodeMap, releaseFocusMotion, fitAllInView]);
+
+  // After the wizard closes, frame the deployed/saved object in the center (no auto-rotate)
+  useEffect(() => {
+    if (createMode !== null) return;
+    const id = pendingFocusIdRef.current;
+    if (!id) return;
+    autoRotateRef.current = false;
+    let attempts = 0;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+
+    const tryFocus = () => {
+      if (cancelled) return;
+      attempts += 1;
+      const cluster = graphDataRef.current.nodes.filter(
+        (n: any) => n.id === id || n.parentId === id,
+      );
+      const ready = cluster.some((n: any) => Number.isFinite(n.x) && Number.isFinite(n.y) && Number.isFinite(n.z));
+      if (ready) {
+        pendingFocusIdRef.current = null;
+        autoRotateRef.current = false;
+        setAmbientForce(false);
+        flyToClusterParallax(id, 1000, { distMul: 1.08 });
+        // Settle once more after links/layout settle
+        timer = setTimeout(() => {
+          if (cancelled) return;
+          autoRotateRef.current = false;
+          flyToClusterParallax(id, 650, { distMul: 1.02 });
+        }, 420);
+        return;
+      }
+      if (attempts < 25) {
+        timer = setTimeout(tryFocus, 80);
+      } else {
+        pendingFocusIdRef.current = null;
+        autoRotateRef.current = false;
+        fitAllInView(800);
+      }
+    };
+
+    timer = setTimeout(tryFocus, 120);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [createMode, dynamicNodes.length, flyToClusterParallax, setAmbientForce, fitAllInView]);
+
+  // Refresh label sprites when names change via patches / dynamic edits / live preview
+  useEffect(() => {
+    const previewMap = new Map(previewNodes.map(n => [n.id, n]));
+    labelSpritesRef.current.forEach((oldLabel, id) => {
+      const n = fullNodeMap.get(id) ?? previewMap.get(id);
+      if (!n || !oldLabel.parent) return;
+      const fontSize = n.type === "object" ? 15 : 11;
+      const neu = makeLabel(
+        n.label,
+        getGraphLabelColor(graphColors, n.type, activeTheme),
+        fontSize,
+        labelStyle,
+      );
+      neu.position.copy(oldLabel.position);
+      oldLabel.parent.add(neu);
+      oldLabel.parent.remove(oldLabel);
+      const map = (oldLabel.material as THREE.SpriteMaterial).map;
+      (oldLabel.material as THREE.SpriteMaterial).dispose();
+      map?.dispose();
+      labelSpritesRef.current.set(id, neu);
+    });
+  // Only when editable content changes — not on selection/hover
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nodePatches, dynamicNodes, previewNodes, graphColors, activeTheme, labelStyle]);
+
+  const handleCameraFlyTo = useCallback((x: number, y: number, z: number) => {
+    autoRotateRef.current = false;
+    const lookAt = { x: x * 0.15, y: 0, z: z * 0.15 };
+    rotCenterRef.current = lookAt;
+    fgRef.current?.cameraPosition({ x: x * 0.15, y: y * 0.15 + 40, z: z * 0.15 + 120 }, lookAt, 1200);
+  }, []);
+
+  const spawnInFrontOfCamera = useCallback(() => {
+    const fg = fgRef.current;
+    const look = rotCenterRef.current;
+    if (!fg) return { x: 0, y: 16, z: 0 };
+    try {
+      const cam = fg.cameraPosition();
+      const dx = look.x - cam.x, dy = look.y - cam.y, dz = look.z - cam.z;
+      const len = Math.hypot(dx, dy, dz) || 1;
+      const dist = Math.min(150, Math.max(95, len * 0.34));
+      return {
+        x: cam.x + (dx / len) * dist,
+        y: cam.y + (dy / len) * dist,
+        z: cam.z + (dz / len) * dist,
+      };
+    } catch {
+      return { x: 0, y: 16, z: 0 };
+    }
+  }, []);
+
+  const handlePreviewChange = useCallback((nextNodes: PanelPreviewNode[], nextEdges: PanelPreviewEdge[]) => {
+    if (nextNodes.length === 0) {
+      previewSpawnRef.current = null;
+      setPreviewNodes([]);
+      setPreviewEdges([]);
+      return;
+    }
+
+    const liveById = new Map<string, any>();
+    (graphDataRef.current.nodes as any[]).forEach((n: any) => {
+      if (n?.isPreview && n.id) liveById.set(n.id, n);
+    });
+
+    if (!previewSpawnRef.current) {
+      const existingObj = liveById.get("__preview_object__")
+        ?? Array.from(liveById.values()).find((n: any) => n.type === "object");
+      previewSpawnRef.current = existingObj && Number.isFinite(existingObj.x)
+        ? { x: existingObj.x, y: existingObj.y, z: existingObj.z }
+        : { x: 0, y: 8, z: 0 };
+    }
+    const spawn = previewSpawnRef.current;
+    const objects = nextNodes.filter(n => n.type === "object");
+    const placed = nextNodes.map(n => {
+      const live = liveById.get(n.id);
+      if (live && Number.isFinite(live.x) && Number.isFinite(live.y) && Number.isFinite(live.z)) {
+        return { ...n, x3d: live.x, y3d: live.y, z3d: live.z } as PanelPreviewNode;
+      }
+      if (n.type === "object") {
+        const oi = objects.indexOf(n);
+        const pos = objects.length <= 1 ? spawn : childOrbit(spawn.x, spawn.y, spawn.z, oi, objects.length, 36);
+        return { ...n, x3d: pos.x, y3d: pos.y, z3d: pos.z } as PanelPreviewNode;
+      }
+      const parent = nextNodes.find(p => p.id === n.parentId && p.type === "object");
+      const siblings = nextNodes.filter(c => c.parentId === n.parentId && c.type === n.type);
+      const idx = siblings.indexOf(n);
+      const origin = parent
+        ? (objects.length <= 1 ? spawn : childOrbit(spawn.x, spawn.y, spawn.z, objects.indexOf(parent), objects.length, 36))
+        : spawn;
+      const pos = childOrbit(origin.x, origin.y, origin.z, idx, Math.max(siblings.length, 1), n.type === "layout" ? 22 : 18);
+      return { ...n, x3d: pos.x, y3d: pos.y, z3d: pos.z } as PanelPreviewNode;
+    });
+    setPreviewNodes(placed);
+    setPreviewEdges(nextEdges);
+  }, []);
+
+  // ── Search ────────────────────────────────────────────────────────────────────
+  const searchResults = useMemo(() => {
+    if (!searchQuery.trim()) return { objects: [] as GNode[], fields: [] as GNode[], layouts: [] as GNode[] };
+    const q = searchQuery.toLowerCase();
+    const m = nodes.filter(n => n.label.toLowerCase().includes(q));
+    return { objects: m.filter(n => n.type === "object").slice(0, 5), fields: m.filter(n => n.type === "field").slice(0, 7), layouts: m.filter(n => n.type === "layout").slice(0, 5) };
+  }, [searchQuery, nodes]);
+
+  const handleSearchSelect = useCallback((node: GNode) => {
+    setSearchQuery(""); setSearchFocused(false);
+    setSelectedId(node.id); setShowGuide(false);
+    autoRotateRef.current = false;
+    clearCameraAnimTimer();
+    cameraAnimTimerRef.current = setTimeout(() => {
+      flyToClusterParallax(node.id, 900, { distMul: 0.72 });
+    }, 50);
+  }, [flyToClusterParallax, clearCameraAnimTimer]);
+
+  // ── Camera controls ───────────────────────────────────────────────────────────
+  const zoomIn = useCallback(() => {
+    autoRotateRef.current = false;
+    const fg = fgRef.current; if (!fg) return;
+    const look = rotCenterRef.current;
+    const p = fg.cameraPosition();
+    const dx = p.x - look.x, dy = p.y - look.y, dz = p.z - look.z;
+    const sc = 0.75;
+    orbitDistRef.current = Math.hypot(dx, dy, dz) * sc;
+    fg.cameraPosition(
+      { x: look.x + dx * sc, y: look.y + dy * sc, z: look.z + dz * sc },
+      { x: look.x, y: look.y, z: look.z },
+      300,
+    );
+  }, []);
+
+  const zoomOut = useCallback(() => {
+    autoRotateRef.current = false;
+    const fg = fgRef.current; if (!fg) return;
+    const look = rotCenterRef.current;
+    const p = fg.cameraPosition();
+    const dx = p.x - look.x, dy = p.y - look.y, dz = p.z - look.z;
+    const dist = Math.hypot(dx, dy, dz) || 1;
+    const MAX_DIST = 1800;
+    const sc = Math.min(1.35, MAX_DIST / dist);
+    orbitDistRef.current = dist * sc;
+    fg.cameraPosition(
+      { x: look.x + dx * sc, y: look.y + dy * sc, z: look.z + dz * sc },
+      { x: look.x, y: look.y, z: look.z },
+      300,
+    );
+  }, []);
+
+  const focusSelected = useCallback(() => {
+    if (!selectedId) return;
+    flyToClusterParallax(selectedId, 1100, { distMul: 0.72 });
+  }, [selectedId, flyToClusterParallax]);
+
+  const selectedNode = selectedId ? fullNodeMap.get(selectedId) : null;
+  const hoveredNode  = hoveredId  ? fullNodeMap.get(hoveredId)  : null;
+  const isDynNode = (id: string | null) => !!id && dynNodeMap.has(id);
+  const hasSearchResults = searchResults.objects.length + searchResults.fields.length + searchResults.layouts.length > 0;
+
+  const objNodes    = useMemo(() => [...nodes, ...(dynamicNodes as unknown as GNode[])].filter(n => n.type === "object"), [nodes, dynamicNodes]);
+  const existingApiNames = useMemo(() =>
+    objNodes
+      .filter(n => n.id !== editDraft?.editId)
+      .map(n => n.objectApiName ?? slugObjectName(n.label)),
+  [objNodes, editDraft?.editId]);
+  const availableObjects = useMemo(() =>
+    objNodes
+      .filter(n => n.id !== editDraft?.editId)
+      .map(n => ({ id: n.id, label: n.label, apiName: n.objectApiName ?? slugObjectName(n.label) })),
+  [objNodes, editDraft?.editId]);
+  const fieldNodes  = useMemo(() => [...nodes, ...(dynamicNodes as unknown as GNode[])].filter(n => n.type === "field"),  [nodes, dynamicNodes]);
+  const layoutNodes = useMemo(() => [...nodes, ...(dynamicNodes as unknown as GNode[])].filter(n => n.type === "layout"), [nodes, dynamicNodes]);
+
+  // Graph canvas is full-bleed under chrome overlays (explore / minimap float on top)
+  const graphLeft = 0;
+  const graphRight = createMode === null && selectedId ? PROPS_PANEL_CHROME_PX : 0;
+  const graphTop = createMode === null ? HEADER_H : 0;
+  const graphW = Math.max(1, dims.w - graphLeft - graphRight);
+  const graphH = Math.max(1, dims.h - graphTop);
+
+  // Keep focus framed when the visible canvas size changes (panel open/close, resize)
+  useEffect(() => {
+    if (createMode !== null) return;
+    const fg = fgRef.current;
+    if (!fg) return;
+    const t = setTimeout(() => {
+      if (selectedIdRef.current) {
+        flyToClusterParallax(selectedIdRef.current, 550, { distMul: 0.72 });
+      } else if (autoRotateRef.current) {
+        fitAllInView(550, { resumeRotate: true });
+      }
+    }, 60);
+    return () => clearTimeout(t);
+  }, [graphW, graphH, createMode, flyToClusterParallax, fitAllInView]);
+
+  return (
+    <GraphColorsProvider colors={graphColors}>
+    <DndProvider backend={HTML5Backend}>
+    <div ref={containerRef} style={{ position: "fixed", inset: 0, background: graphBg, fontFamily: "'Inter', system-ui, sans-serif" }}>
+
+      {/* ─── 3D FORCE GRAPH (full-bleed; left chrome overlays on top) ─────────── */}
+      <div
+        style={{
+          position: "absolute",
+          top: graphTop,
+          left: 0,
+          right: graphRight,
+          bottom: 0,
+          overflow: "hidden",
+        }}
+      >
+        <ForceGraph3D
+          ref={fgRef}
+          graphData={graphData}
+          width={graphW}
+          height={graphH}
+          backgroundColor={graphBg}
+          showNavInfo={false}
+
+          nodeId="id"
+          nodeLabel={() => ""}
+          nodeThreeObject={nodeThreeObj}
+          nodeThreeObjectExtend={false}
+          nodeColor={nodeColorFn}
+          nodeVal={nodeValFn}
+          nodeVisibility={nodeVisibilityFn}
+          nodeOpacity={0.95}
+
+          linkSource="source"
+          linkTarget="target"
+          linkColor={linkColorFn}
+          linkWidth={linkWidthFn}
+          linkVisibility={linkVisibilityFn}
+          linkOpacity={0.7}
+          linkDirectionalParticles={linkParticlesFn}
+          linkDirectionalParticleSpeed={LINK_PARTICLE_SPEED}
+          linkDirectionalParticleWidth={linkParticleWidthFn}
+          linkDirectionalParticleColor={linkParticleColorFn}
+
+          onNodeClick={handleNodeClick}
+          onNodeHover={handleNodeHover}
+          onNodeDrag={() => { autoRotateRef.current = false; }}
+          onBackgroundClick={handleBgClick}
+          onEngineStop={handleEngineStop}
+
+          enableNodeDrag={true}
+          cooldownTicks={Infinity}
+          d3AlphaDecay={0.02}
+          d3VelocityDecay={0.35}
+          d3AlphaMin={0.001}
+        />
+      </div>
+
+      {/* ─── HEADER ────────────────────────────────────────────────────────────── */}
+      {createMode === null && (
+      <header className="absolute top-0 left-0 right-0 z-30 flex items-stretch h-13"
+        style={{ background: "var(--app-shell-bg)", borderBottom: "1px solid var(--app-border)", height: HEADER_H, paddingLeft: CHROME_INSET, paddingRight: CHROME_INSET }}>
+
+        {/* Menu + Logo — menu left edge at 20px to match Explore panel */}
+        <div className="flex items-center gap-3 shrink-0" style={{ minWidth: 200 }}>
+          <button
+            type="button"
+            aria-label="Open menu"
+            className="flex items-center justify-center shrink-0 rounded-md"
+            style={{
+              width: 32,
+              height: 32,
+              padding: 0,
+              background: "transparent",
+              border: "none",
+              color: "var(--app-text-secondary)",
+              cursor: "pointer",
+            }}
+            onMouseEnter={e => { e.currentTarget.style.color = "var(--app-text-primary)"; }}
+            onMouseLeave={e => { e.currentTarget.style.color = "var(--app-text-secondary)"; }}
+          >
+            <svg width="18" height="18" viewBox="0 0 18 18" fill="currentColor" aria-hidden="true">
+              <rect x="1" y="1" width="4" height="4" rx="0.6" />
+              <rect x="7" y="1" width="4" height="4" rx="0.6" />
+              <rect x="13" y="1" width="4" height="4" rx="0.6" />
+              <rect x="1" y="7" width="4" height="4" rx="0.6" />
+              <rect x="7" y="7" width="4" height="4" rx="0.6" />
+              <rect x="13" y="7" width="4" height="4" rx="0.6" />
+              <rect x="1" y="13" width="4" height="4" rx="0.6" />
+              <rect x="7" y="13" width="4" height="4" rx="0.6" />
+              <rect x="13" y="13" width="4" height="4" rx="0.6" />
+            </svg>
+          </button>
+          <SabLogo />
+        </div>
+
+        {/* Center nav tabs */}
+        <nav className="flex items-stretch flex-1 justify-center gap-1 self-stretch">
+          {([
+            { key: "applications", label: "Applications" },
+            { key: "layouts",      label: "Layouts"      },
+            { key: "objects",      label: "Objects"      },
+            { key: "workbench",    label: "Workbench"    },
+          ] as const).map(({ key, label }) => {
+            const isActive = key === "objects";
+            return (
+              <button key={key}
+                className="flex items-center"
+                style={{
+                  padding: "0 16px",
+                  height: "100%",
+                  background: "transparent",
+                  borderTop: "none", borderLeft: "none", borderRight: "none",
+                  borderBottom: isActive ? "2px solid var(--app-text-accent-muted)" : "2px solid transparent",
+                  color: isActive ? "var(--app-text-accent-muted)" : "var(--app-text-muted)",
+                  fontSize: 13,
+                  fontWeight: isActive ? 600 : 400,
+                  cursor: "pointer",
+                  transition: "all 0.15s",
+                  letterSpacing: "0.01em",
+                }}
+                onMouseEnter={e => { if (!isActive) e.currentTarget.style.color = "var(--app-text-secondary)"; }}
+                onMouseLeave={e => { if (!isActive) e.currentTarget.style.color = "var(--app-text-muted)"; }}>
+                {label}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Right: theme toggle + Create Object CTA */}
+        <div className="flex items-center gap-3 shrink-0 self-center" style={{ minWidth: 200, justifyContent: "flex-end" }}>
+          <ThemeToggle />
+          <button
+            onClick={() => { setCreateMode("launcher"); setEditDraft(null); setSelectedId(null); autoRotateRef.current = false; }}
+            className="flex items-center gap-2 px-4 h-8 rounded-lg shrink-0"
+            style={{
+              background: "var(--app-btn-primary-bg)",
+              color: "var(--app-btn-primary-text)",
+              fontSize: 13,
+              fontWeight: 600,
+              border: "none",
+              cursor: "pointer",
+              letterSpacing: "0.01em",
+              transition: "all 0.15s",
+              boxShadow: "0 1px 4px var(--app-btn-primary-shadow)",
+              visibility: createMode !== null ? "hidden" : "visible",
+              pointerEvents: createMode !== null ? "none" : "auto",
+            }}
+            onMouseEnter={e => { e.currentTarget.style.background = "var(--app-btn-primary-hover)"; e.currentTarget.style.boxShadow = "0 2px 8px var(--app-btn-primary-shadow)"; }}
+            onMouseLeave={e => { e.currentTarget.style.background = "var(--app-btn-primary-bg)"; e.currentTarget.style.boxShadow = "0 1px 4px var(--app-btn-primary-shadow)"; }}>
+            <Plus size={13} />
+            Create Object
+          </button>
+        </div>
+      </header>
+      )}
+
+      {/* ─── LEFT PANEL ──────────────────────────────────────────────────────── */}
+      {createMode === null && (
+      <div className="absolute z-20 w-48 overflow-hidden"
+        style={{
+          top: HEADER_H + CHROME_INSET,
+          left: CHROME_INSET,
+          borderRadius: 16,
+          background: PANEL_OVERLAY_BG,
+          border: "1px solid var(--app-border)",
+          backdropFilter: "blur(16px)",
+          WebkitBackdropFilter: "blur(16px)",
+          boxShadow: "var(--app-shell-shadow)",
+          pointerEvents: "auto",
+        }}>
+        <div style={{ padding: CHROME_INSET - 4 }}>
+          <div style={{ color: "var(--app-text-muted)", fontSize: 10, letterSpacing: "0.12em", marginBottom: 10, fontWeight: 600 }}>EXPLORE</div>
+          <div style={{ marginBottom: 12 }}>
+            {[
+              { key: "objects"  as const, label: "Objects",  count: objNodes.length,    color: graphColors.object },
+              { key: "fields"   as const, label: "Fields",   count: fieldNodes.length,  color: graphColors.field  },
+              { key: "layouts"  as const, label: "Layouts",  count: layoutNodes.length, color: graphColors.layout },
+            ].map(({ key, label, count, color }) => (
+              <div key={key} className="flex items-center justify-between mb-2.5">
+                <button className="flex items-center gap-2" onClick={() => setVisibility(v => ({ ...v, [key]: !v[key] }))}
+                  style={{ background: "none", border: "none", cursor: "pointer", padding: 0 }}>
+                  <div className="w-2.5 h-2.5 rounded-full" style={{ background: visibility[key] ? color : "transparent", border: `1.5px solid ${visibility[key] ? color : "var(--app-text-disabled)"}`, boxShadow: visibility[key] ? `0 0 6px ${color}88` : "none", transition: "all 0.2s" }} />
+                  <span style={{ color: visibility[key] ? "var(--app-text-primary)" : "var(--app-text-muted)", fontSize: 12, transition: "color 0.2s" }}>{label}</span>
+                </button>
+                <span style={{ color: "var(--app-text-secondary)", fontSize: 11, fontVariantNumeric: "tabular-nums" }}>{count}</span>
+              </div>
+            ))}
+          </div>
+          <div style={{ borderTop: "1px solid var(--app-border-subtle)", margin: "10px 0" }} />
+          <div style={{ color: "var(--app-text-muted)", fontSize: 10, letterSpacing: "0.08em", marginBottom: 8, fontWeight: 600 }}>RELATIONSHIPS</div>
+          <div className="space-y-2">
+            {[
+              { label: "Object ↔ Object",  c: graphColors.object },
+              { label: "Object ↔ Field",   c: graphColors.field  },
+              { label: "Object ↔ Layout",  c: graphColors.layout },
+              { label: "Field ↔ Field",    c: graphColors.fieldLookup, dash: true },
+            ].map(({ label, c, dash }) => (
+              <div key={label} className="flex items-center gap-2">
+                <svg width={20} height={6}>
+                  <line x1={0} y1={3} x2={20} y2={3} stroke={c} strokeWidth={1.5} strokeDasharray={dash ? "3 2" : ""} opacity={0.8} />
+                </svg>
+                <span style={{ color: "var(--app-text-primary)", fontSize: 12, fontWeight: 400 }}>{label}</span>
+              </div>
+            ))}
+          </div>
+
+          <div style={{ borderTop: "1px solid var(--app-border-subtle)", marginTop: 12, paddingTop: 10 }}>
+            <div style={{ color: "var(--app-text-muted)", fontSize: 10, letterSpacing: "0.08em", marginBottom: 6, fontWeight: 600 }}>VIEW</div>
+            <button className="w-full py-1.5 rounded-lg text-center text-xs flex items-center justify-center gap-1.5"
+              style={{ background: `${graphColors.object}18`, border: `1px solid ${graphColors.object}44`, color: "var(--app-text-body)", transition: "all 0.2s", cursor: "pointer" }}
+              onClick={() => { autoRotateRef.current = !autoRotateRef.current; }}>
+              <RotateCcw size={10} />
+              Auto-rotate
+            </button>
+          </div>
+
+        </div>
+      </div>
+      )}
+
+      {/* ─── GRAPH SEARCH OVERLAY (top-right of universe) ───────────────────── */}
+      {createMode === null && (
+      <div className="absolute z-20" style={{ top: HEADER_H + CHROME_INSET, right: CHROME_INSET, transition: "right 0.25s ease" }}>
+        <div className="relative">
+          <div className="flex items-center gap-2 px-3 h-9 rounded-lg"
+            style={{
+              background: "var(--app-shell-bg-floating-soft)",
+              border: `1px solid ${searchFocused ? `${graphColors.object}66` : "var(--app-border)"}`,
+              backdropFilter: "blur(16px)",
+              boxShadow: searchFocused ? "var(--app-search-shadow-focus)" : "var(--app-search-shadow)",
+              transition: "all 0.2s",
+              width: searchFocused || searchQuery ? 240 : 200,
+            }}>
+            <Search size={13} style={{ color: searchFocused ? graphColors.objectBright : "var(--app-text-muted)", flexShrink: 0, transition: "color 0.2s" }} />
+            <input
+              className="flex-1 bg-transparent outline-none"
+              style={{ color: "var(--app-text-primary)", fontSize: 13, caretColor: graphColors.objectBright }}
+              placeholder="Search objects, fields…"
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.target.value)}
+              onFocus={() => setSearchFocused(true)}
+              onBlur={() => setTimeout(() => setSearchFocused(false), 160)}
+            />
+            {searchQuery && (
+              <button onClick={() => setSearchQuery("")} style={{ color: "var(--app-text-muted)", background: "none", border: "none", cursor: "pointer", padding: 0, display: "flex" }}>
+                <X size={11} />
+              </button>
+            )}
+          </div>
+          {searchFocused && hasSearchResults && (
+            <div className="absolute top-11 right-0 rounded-xl overflow-hidden"
+              style={{
+                width: 260,
+                maxHeight: "min(60vh, 360px)",
+                overflowY: "auto",
+                padding: 16,
+                background: "var(--app-shell-bg-floating)",
+                border: "1px solid var(--app-border)",
+                backdropFilter: "blur(20px)",
+                zIndex: 50,
+                boxShadow: "var(--app-shell-shadow-lg)",
+                scrollbarWidth: "thin",
+                scrollbarColor: "var(--app-scrollbar-thumb-strong) transparent",
+              }}>
+              {(["objects","fields","layouts"] as const)
+                .filter(type => searchResults[type].length > 0)
+                .map((type, typeIdx) => {
+                const items = searchResults[type];
+                const dotColor = type === "objects" ? graphColors.object : type === "fields" ? graphColors.field : graphColors.layout;
+                return (
+                  <div key={type} style={{ marginTop: typeIdx === 0 ? 0 : 12 }}>
+                    <div style={{
+                      color: "var(--app-text-muted)",
+                      fontSize: 10,
+                      letterSpacing: "0.08em",
+                      fontWeight: 600,
+                      marginBottom: 8,
+                    }}>
+                      {type.toUpperCase()}
+                    </div>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                      {items.map(node => (
+                        <button key={node.id} className="w-full text-left flex items-center gap-2"
+                          style={{
+                            color: "var(--app-text-primary)",
+                            fontSize: 12,
+                            padding: "8px 0",
+                            transition: "background 0.15s, color 0.2s",
+                            background: "transparent",
+                            border: "none",
+                            cursor: "pointer",
+                            borderRadius: 8,
+                          }}
+                          onMouseEnter={e => (e.currentTarget.style.background = "var(--app-shell-bg-hover)")}
+                          onMouseLeave={e => (e.currentTarget.style.background = "transparent")}
+                          onMouseDown={() => handleSearchSelect(node)}>
+                          <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: dotColor }} />
+                          {node.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+      )}
+
+      {/* ─── DETAIL PANEL ────────────────────────────────────────────────────── */}
+      {selectedNode && createMode === null && (() => {
+        const closePanel = () => {
+          setSelectedId(null);
+          releaseFocusMotion();
+          fitAllInView(700, { restoreMotion: true, resumeRotate: true });
+        };
+        const selectId = (id: string) => {
+          setSelectedId(id);
+          clearCameraAnimTimer();
+          cameraAnimTimerRef.current = setTimeout(() => {
+            flyToClusterParallax(id, 900, { distMul: 0.72 });
+          }, 50);
+        };
+        const related = Array.from(fullNodeMap.values());
+
+        if (selectedNode.type === "object" || selectedNode.type === "field" || isDynNode(selectedNode.id)) {
+          return (
+            <ObjectPropertiesPanel
+              node={selectedNode}
+              relatedNodes={related}
+              isUserCreated={isDynNode(selectedNode.id) || (selectedNode.parentId ? isDynNode(selectedNode.parentId) : false)}
+              onClose={closePanel}
+              onNodeSelect={selectId}
+              onDeleteObject={handleDeleteObject}
+              onEditObject={handleEditObject}
+            />
+          );
+        }
+        return (
+          <DetailPanel
+            node={selectedNode}
+            nodeMap={fullNodeMap}
+            edges={[...edges, ...dynamicEdges]}
+            onClose={closePanel}
+            onNodeSelect={n => selectId(n.id)}
+          />
+        );
+      })()}
+
+      {/* ─── CANVAS CONTROLS ─────────────────────────────────────────────────── */}
+      {/* Hide while creating, or while the right properties/detail panel is open */}
+      {createMode === null && !selectedNode && (
+        <CanvasControls
+          onZoomIn={zoomIn}
+          onZoomOut={zoomOut}
+          onFocusSelected={focusSelected}
+          hasSelection={!!selectedId}
+        />
+      )}
+
+      {/* ─── MINIMAP ─────────────────────────────────────────────────────────── */}
+      {createMode === null && (
+        <MiniMap
+          nodes={[...nodes, ...(dynamicNodes as unknown as GNode[])]}
+          selectedId={selectedId}
+          visibility={visibility}
+        />
+      )}
+
+      {/* ─── TOOLTIP ─────────────────────────────────────────────────────────── */}
+      {hoveredNode && (
+        <Tooltip node={hoveredNode} x={mousePos.x + 16} y={mousePos.y - 10} nodes={[...nodes, ...dynamicNodes as unknown as GNode[]]} edges={edges} />
+      )}
+
+      {/* ─── GUIDE ───────────────────────────────────────────────────────────── */}
+      {showGuide && createMode === null && (
+        <div className="absolute bottom-20 left-1/2 z-10 pointer-events-none"
+          style={{ transform: "translateX(-50%)", textAlign: "center", animation: "fadeGuide 3s ease-in-out infinite" }}>
+          <style>{`@keyframes fadeGuide{0%,100%{opacity:0.4}50%{opacity:0.85}}`}</style>
+          <div className="text-sm text-muted-foreground">Drag to orbit · Scroll to zoom · Click a node to explore</div>
+        </div>
+      )}
+
+      {/* ─── CREATE OBJECT ROUTING ───────────────────────────────────────────── */}
+      {createMode === "launcher" && (
+        <CreateObjectLauncher
+          onClose={handlePanelClose}
+          onSelect={(mode) => setCreateMode(mode)}
+        />
+      )}
+      {createMode === "manual" && (
+        <CreateObjectWizard
+          // Stable key for the whole open session so save success is not remounted as step 1
+          key={editDraft?.editId ? `edit-${editDraft.editId}` : "create-new"}
+          onClose={handlePanelClose}
+          onObjectCreated={handleObjectCreated}
+          onPreviewChange={handlePreviewChange}
+          editInitial={editDraft}
+          existingApiNames={existingApiNames}
+          availableObjects={availableObjects}
+        />
+      )}
+      {createMode === "ai" && (
+        <CreateObjectAIPanel
+          onClose={handlePanelClose}
+          onObjectCreated={handleObjectCreated}
+          onPreviewChange={handlePreviewChange}
+          existingApiNames={existingApiNames}
+        />
+      )}
+      {createMode === "template" && (
+        <CreateObjectTemplatePanel
+          onClose={handlePanelClose}
+          onObjectCreated={handleObjectCreated}
+          onPreviewChange={handlePreviewChange}
+          onCameraFlyTo={handleCameraFlyTo}
+        />
+      )}
+
+    </div>
+    </DndProvider>
+    </GraphColorsProvider>
+  );
+}
