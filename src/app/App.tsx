@@ -33,6 +33,8 @@ interface GNode {
   objectApiName?: string; starred?: boolean; tracked?: boolean; isPrimary?: boolean;
   lifecycleStatus?: "Draft" | "Built" | "Deployed";
   objectSettings?: ObjectSettings;
+  /** Shared id for multi-object suite deploys — isolation shows the whole suite cluster. */
+  suiteGroupId?: string;
 }
 interface GEdge { id: string; from: string; to: string; type: EdgeType; }
 interface FGNode extends GNode { x: number; y: number; z: number; vx?: number; vy?: number; vz?: number; }
@@ -48,6 +50,51 @@ interface DynNode {
   lifecycleStatus?: "Draft" | "Built" | "Deployed";
   relatedObjectId?: string;
   objectSettings?: ObjectSettings;
+  suiteGroupId?: string;
+}
+
+/** Object + its fields/layouts, or the full suite when the focus object belongs to one. */
+function resolveFocusClusterIds(
+  nodeId: string,
+  nodeMap: Map<string, GNode>,
+  liveNodes?: ReadonlyArray<{ id: string; type?: string; parentId?: string; suiteGroupId?: string; isPreview?: boolean }>,
+): Set<string> {
+  const live = liveNodes ?? [];
+  const sel = nodeMap.get(nodeId) ?? (live.find(n => n.id === nodeId) as GNode | undefined);
+  if (!sel) return new Set([nodeId]);
+
+  const focusObjId = sel.type === "object" ? sel.id : (sel.parentId ?? sel.id);
+  const focusObj = nodeMap.get(focusObjId)
+    ?? (live.find(n => n.id === focusObjId) as GNode | undefined);
+  const suiteId = focusObj?.suiteGroupId;
+
+  const objectIds = new Set<string>();
+  if (suiteId) {
+    nodeMap.forEach(n => {
+      if (n.type === "object" && n.suiteGroupId === suiteId) objectIds.add(n.id);
+    });
+    live.forEach(n => {
+      if (n.type === "object" && n.suiteGroupId === suiteId) objectIds.add(n.id);
+    });
+  } else if ((sel as { isPreview?: boolean }).isPreview || live.some(n => n.id === focusObjId && n.isPreview)) {
+    // Live AI/template preview: treat all preview objects as one cluster
+    const previewObjects = live.filter(n => n.isPreview && n.type === "object");
+    if (previewObjects.length > 1) {
+      previewObjects.forEach(n => objectIds.add(n.id));
+    } else {
+      objectIds.add(focusObjId);
+    }
+  } else {
+    objectIds.add(focusObjId);
+  }
+
+  const ids = new Set<string>(objectIds);
+  const consider = (n: { id: string; parentId?: string }) => {
+    if (n.parentId && objectIds.has(n.parentId)) ids.add(n.id);
+  };
+  nodeMap.forEach(consider);
+  live.forEach(consider);
+  return ids;
 }
 
 function isLookupLike(fieldType?: string) {
@@ -1081,14 +1128,9 @@ export default function App() {
     freezeGraphNodes();
     setAmbientForce(false);
 
-    const selNode = fullNodeMap.get(nodeId);
-    const focusObjId = selNode
-      ? (selNode.type === "object" ? selNode.id : (selNode.parentId ?? selNode.id))
-      : nodeId;
-
-    const cluster = graphDataRef.current.nodes.filter(
-      (n: any) => n.id === focusObjId || n.parentId === focusObjId || n.id === nodeId
-    );
+    const liveNodes = graphDataRef.current.nodes as any[];
+    const clusterIds = resolveFocusClusterIds(nodeId, fullNodeMap, liveNodes);
+    const cluster = liveNodes.filter((n: any) => clusterIds.has(n.id));
     if (cluster.length === 0) return;
 
     let cx = 0, cy = 0, cz = 0;
@@ -1239,11 +1281,12 @@ export default function App() {
   const nodeVisibilityFn = useCallback((node: any) => {
     const n = node as GNode;
     if (selectedId) {
-      const selNode = fullNodeMap.get(selectedId);
-      if (selNode) {
-        const focusObjId = selNode.type === "object" ? selNode.id : (selNode.parentId ?? selNode.id);
-        return n.id === focusObjId || n.parentId === focusObjId;
-      }
+      const clusterIds = resolveFocusClusterIds(
+        selectedId,
+        fullNodeMap,
+        graphDataRef.current.nodes as any[],
+      );
+      if (clusterIds.size > 0) return clusterIds.has(n.id);
     }
     if (n.type === "field"  && !visibility.fields)  return false;
     if (n.type === "layout" && !visibility.layouts) return false;
@@ -1281,16 +1324,15 @@ export default function App() {
   // ── Link visibility — isolation mode hides cross-cluster links ───────────────
   const linkVisibilityFn = useCallback((link: any) => {
     if (selectedId) {
-      const selNode = fullNodeMap.get(selectedId);
-      if (selNode) {
-        const focusObjId = selNode.type === "object" ? selNode.id : (selNode.parentId ?? selNode.id);
+      const clusterIds = resolveFocusClusterIds(
+        selectedId,
+        fullNodeMap,
+        graphDataRef.current.nodes as any[],
+      );
+      if (clusterIds.size > 0) {
         const from = typeof link.source === "object" ? link.source?.id : link.source;
         const to   = typeof link.target === "object" ? link.target?.id : link.target;
-        const fromNode = fullNodeMap.get(from);
-        const toNode   = fullNodeMap.get(to);
-        const fromIn = fromNode && (fromNode.id === focusObjId || fromNode.parentId === focusObjId);
-        const toIn   = toNode   && (toNode.id   === focusObjId || toNode.parentId   === focusObjId);
-        return !!(fromIn && toIn);
+        return clusterIds.has(from) && clusterIds.has(to);
       }
     }
     if ((link.type === "obj-field" || link.type === "field-field") && !visibility.fields)  return false;
@@ -1480,9 +1522,13 @@ export default function App() {
     if (createMode === null || previewNodes.length === 0) return;
     const obj = previewNodes.find(n => n.type === "object");
     if (!obj) return;
+    const objectCount = previewNodes.filter(n => n.type === "object").length;
     autoRotateRef.current = false;
     const t = setTimeout(() => {
-      flyToClusterParallax(obj.id, 700, { distMul: 1.25, lookYShift: -6 });
+      flyToClusterParallax(obj.id, 700, {
+        distMul: objectCount > 1 ? 1.45 : 1.25,
+        lookYShift: -6,
+      });
     }, 140);
     return () => clearTimeout(t);
   }, [createMode, previewNodes.length, flyToClusterParallax]);
@@ -1747,25 +1793,47 @@ export default function App() {
     };
 
     if (obj.isTemplate && Array.isArray(obj.objects)) {
+      const suiteGroupId = `suite_${obj.templateId ?? ts}`;
       const nameToId: Record<string, string> = {};
+      // Map AI preview placeholder ids (__ai_objN__) → real deployed ids for lookup edges
+      const previewObjIdToReal: Record<string, string> = {};
+      const objectOrigins: Array<{ oid: string; origin: { x: number; y: number; z: number }; o: any; pObj: any }> = [];
+
       obj.objects.forEach((o: any, oi: number) => {
         const oid = `created_${ts}_${oi}`;
         if (oi === 0) firstObjId = oid;
         const pObj = previewObjects[oi];
         const origin = livePos(pObj, pos3(o.x3d ?? 0, o.y3d ?? 8, o.z3d ?? 0));
         nameToId[o.name] = oid;
+        if (pObj?.id) previewObjIdToReal[pObj.id] = oid;
+        previewObjIdToReal[`__ai_obj${oi}__`] = oid;
+        objectOrigins.push({ oid, origin, o, pObj });
         newDynNodes.push({
           id: oid, type: "object", label: o.name, ...origin,
           description: o.description,
           objectType: o.objectType ?? "Normal",
           lifecycleStatus: "Deployed",
+          suiteGroupId,
         });
+      });
+
+      const remapRel = (relId?: string) => {
+        if (!relId) return undefined;
+        return previewObjIdToReal[relId] ?? nameToId[relId] ?? relId;
+      };
+
+      objectOrigins.forEach(({ oid, origin, o, pObj }) => {
+        const fields = (o.fields ?? []).map((f: any) => ({
+          ...f,
+          relatedObjectId: remapRel(f.relatedObjectId),
+        }));
         appendChildren(
-          oid, origin, o.fields ?? [], o.layouts ?? [],
+          oid, origin, fields, o.layouts ?? [],
           previewByParent(pObj?.id, "field"),
           previewByParent(pObj?.id, "layout"),
         );
       });
+
       (obj.objEdges ?? []).forEach((e: any, i: number) => {
         const fromId = nameToId[e.from], toId = nameToId[e.to];
         if (fromId && toId) newDynEdges.push({ id: `tpl_oo_${ts}_${i}`, from: fromId, to: toId, type: "obj-obj" as EdgeType });
@@ -1801,6 +1869,7 @@ export default function App() {
     pendingFocusIdRef.current = flyTargetId;
 
     // Freeze new cluster at spawn so it stays visible while the camera frames it
+    const suiteObjectCount = obj.isTemplate && Array.isArray(obj.objects) ? obj.objects.length : 1;
     setTimeout(() => {
       const ids = new Set(newDynNodes.map(n => n.id));
       graphDataRef.current.nodes.forEach((n: any) => {
@@ -1813,7 +1882,9 @@ export default function App() {
         n.vz = 0;
       });
       setAmbientForce(false);
-      flyToClusterParallax(flyTargetId, 900, { distMul: 1.05 });
+      flyToClusterParallax(flyTargetId, 900, {
+        distMul: suiteObjectCount > 1 ? 1.35 : 1.05,
+      });
     }, 80);
   }, [unfreezeGraphNodes, setAmbientForce, fullNodeMap, flyToClusterParallax]);
 
@@ -1848,20 +1919,22 @@ export default function App() {
     const tryFocus = () => {
       if (cancelled) return;
       attempts += 1;
-      const cluster = graphDataRef.current.nodes.filter(
-        (n: any) => n.id === id || n.parentId === id,
-      );
+      const liveNodes = graphDataRef.current.nodes as any[];
+      const clusterIds = resolveFocusClusterIds(id, fullNodeMap, liveNodes);
+      const cluster = liveNodes.filter((n: any) => clusterIds.has(n.id));
       const ready = cluster.some((n: any) => Number.isFinite(n.x) && Number.isFinite(n.y) && Number.isFinite(n.z));
       if (ready) {
         pendingFocusIdRef.current = null;
         autoRotateRef.current = false;
         setAmbientForce(false);
-        flyToClusterParallax(id, 1000, { distMul: 1.08 });
+        // Pull back farther for multi-object suites so the whole cluster fits
+        const suitePull = clusterIds.size > 8 ? 1.35 : 1.12;
+        flyToClusterParallax(id, 1000, { distMul: suitePull });
         // Settle once more after links/layout settle
         timer = setTimeout(() => {
           if (cancelled) return;
           autoRotateRef.current = false;
-          flyToClusterParallax(id, 650, { distMul: 1.02 });
+          flyToClusterParallax(id, 650, { distMul: Math.max(1.05, suitePull * 0.92) });
         }, 420);
         return;
       }
@@ -1879,7 +1952,7 @@ export default function App() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [createMode, dynamicNodes.length, flyToClusterParallax, setAmbientForce, fitAllInView]);
+  }, [createMode, dynamicNodes.length, flyToClusterParallax, setAmbientForce, fitAllInView, fullNodeMap]);
 
   // Refresh label sprites when names change via patches / dynamic edits / live preview
   useEffect(() => {

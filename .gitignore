@@ -4,3 +4,6 @@ dist
 *.local
 .cursor
 .agents
+
+# Local Netlify folder
+.netlify

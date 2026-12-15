@@ -3,7 +3,7 @@ import {
   X, ArrowLeft, ArrowUp, Sparkles, Zap, Check, Trash2, Plus,
   Type, Mail, Calendar, ListFilter, Hash, DollarSign,
   Paperclip, Link2, Globe, GitBranch, AlignLeft, Lock, Clock,
-  Layers, MoreHorizontal, Mic, ChevronDown,
+  Layers, Mic, ChevronDown,
 } from "lucide-react";
 import {
   wizardFieldToGraph,
@@ -198,6 +198,12 @@ const AI_CHAT_W = 300;
 /** Graph object violet — used for object chips in AI review. */
 const OBJECT_DOT = "var(--app-graph-object)";
 
+type ClarifyingQuestion = {
+  id: string;
+  prompt: string;
+  options: string[];
+};
+
 type ChatEntry =
   | { id: string; kind: "user"; text: string }
   | {
@@ -206,8 +212,12 @@ type ChatEntry =
       text: string;
       working?: boolean;
       duration?: string;
-      cardTitle?: string;
-      versionLabel?: string;
+      /** Visual weight in the chat hierarchy */
+      tone?: "title" | "body" | "log";
+      question?: ClarifyingQuestion;
+      questionStep?: number;
+      questionTotal?: number;
+      selectedOption?: string;
     };
 
 function uid(prefix: string): string {
@@ -219,6 +229,362 @@ function suiteThemeHeading(suiteName: string): string {
   return `${base} objects`;
 }
 
+function buildThinkingMessage(suiteName: string): string {
+  const theme = suiteName.replace(/\s*Suite\s*$/i, "").trim() || suiteName;
+  return [
+    `Reading your prompt for a ${theme} plan.`,
+    "I can see the direction, but a few details are still unclear.",
+    "I’ll ask a short set of questions before drafting the structure…",
+  ].join("\n");
+}
+
+/** Short plan-log line for one object as it appears in the preview. */
+function buildObjectPlanLogLine(obj: GenObject, fieldCount: number): string {
+  if (fieldCount <= 0) {
+    return `Adding ${obj.name} to the plan — ${obj.description.toLowerCase()}.`;
+  }
+  const fields = obj.fields.slice(0, fieldCount);
+  const labels = fields.map(f => f.label);
+  const shown = labels.slice(0, 3);
+  const extra = labels.length > shown.length ? ` (+${labels.length - shown.length})` : "";
+  return `Drafted ${obj.name} fields: ${shown.join(", ")}${extra}.`;
+}
+
+/** Four clarifying questions with selectable options (asked one at a time). */
+function buildClarifyingQuestions(suite: GenSuite): ClarifyingQuestion[] {
+  const theme = suite.suiteName.replace(/\s*Suite\s*$/i, "").trim() || suite.suiteName;
+  const names = suite.objects.map(o => o.name);
+  const primary = names[0] ?? "Primary";
+  const secondary = names[1] ?? names[0] ?? "Related";
+  const keyed = theme.toLowerCase();
+
+  if (keyed.includes("crm")) {
+    return [
+      {
+        id: "crm-users",
+        prompt: "Who will primarily work in this CRM day to day, and whose workflow should the objects optimize for first?",
+        options: [
+          "Mostly the sales team closing pipeline and following up on leads",
+          "Mostly support or customer-success teams managing relationships",
+          "Partner or channel teams collaborating on shared accounts",
+          "A mixed group of sales, support, and partners sharing the same model",
+        ],
+      },
+      {
+        id: "crm-people",
+        prompt: "How should people be represented before they become customers — should Lead and Contact stay separate?",
+        options: [
+          "Keep Lead and Contact as separate objects with a clear conversion path",
+          "Use one shared people object and distinguish status with fields",
+          "Start with Contact only and capture prospects as a Contact status",
+          "I’m not sure yet — suggest the simplest pattern for a first release",
+        ],
+      },
+      {
+        id: "crm-deals",
+        prompt: "How detailed should Deal tracking be in the first version of this plan?",
+        options: [
+          "Simple pipeline stages with amount and close date are enough",
+          "Stages plus manager approvals before a deal can move forward",
+          "Support multi-currency deal values and region-specific stages",
+          "Keep Deal minimal for now — mainly value and owner, refine later",
+        ],
+      },
+      {
+        id: "crm-connect",
+        prompt: "Which external connection should this plan be designed around first?",
+        options: [
+          "Email and calendar so activities stay tied to people and deals",
+          "Syncing with an existing external CRM as the system of record",
+          "Marketing tools that feed leads and campaign attribution",
+          "No integrations yet — focus on a clean core object model first",
+        ],
+      },
+    ];
+  }
+  if (keyed.includes("hr")) {
+    return [
+      {
+        id: "hr-audience",
+        prompt: "Who should this HR model cover in the first release?",
+        options: [
+          "Full-time employees only, with a lean employee record",
+          "Employees and contractors together in the same workforce model",
+          "Employees, contractors, and vendors that interact with HR processes",
+          "I’m not sure yet — start with employees and leave room to expand",
+        ],
+      },
+      {
+        id: "hr-focus",
+        prompt: "Which HR process should the first object plan optimize for?",
+        options: [
+          "Onboarding and employee setup from offer to day one",
+          "Leave and attendance requests with visible balances",
+          "Payroll-related records and pay-cycle inputs",
+          "Balance onboarding, leave, and payroll evenly in v1",
+        ],
+      },
+      {
+        id: "hr-approvals",
+        prompt: "How should approvals work inside this plan?",
+        options: [
+          "Managers approve both leave and expenses in this model",
+          "Managers approve leave only; expenses stay outside for now",
+          "Skip in-app approvals for v1 and keep statuses manual",
+          "Approvals will happen in another tool — just store the outcome",
+        ],
+      },
+      {
+        id: "hr-org",
+        prompt: "How important is org structure on day one?",
+        options: [
+          "Need department and reporting manager relationships immediately",
+          "Need reporting manager only; departments can wait",
+          "Keep a flat workforce model with no hierarchy yet",
+          "Decide hierarchy later after the core employee fields settle",
+        ],
+      },
+    ];
+  }
+  if (keyed.includes("commerce") || keyed.includes("e-commerce") || keyed.includes("store")) {
+    return [
+      {
+        id: "ecom-goods",
+        prompt: "What kind of catalog should this commerce plan support first?",
+        options: [
+          "Physical products that need shipping and inventory",
+          "Digital goods delivered without warehouse fulfillment",
+          "Both physical and digital products in the same catalog",
+          "Services or bookings more than a traditional product catalog",
+        ],
+      },
+      {
+        id: "ecom-fulfill",
+        prompt: "How complex should order fulfillment be in the first plan?",
+        options: [
+          "Single warehouse with a simple fulfillment status flow",
+          "Multi-warehouse inventory and location-aware fulfillment",
+          "Digital delivery only — no warehouse objects needed",
+          "Keep fulfillment very light for v1 and expand after launch",
+        ],
+      },
+      {
+        id: "ecom-checkout",
+        prompt: "How should buyers be modeled at checkout?",
+        options: [
+          "Registered customers only with saved profiles",
+          "Support guest checkout as well as registered customers",
+          "B2B account-based buying with company-level orders",
+          "I’m not sure yet — recommend the simplest checkout model",
+        ],
+      },
+      {
+        id: "ecom-pricing",
+        prompt: "Which pricing behavior should the plan emphasize first?",
+        options: [
+          "Promotions and discount rules on products and orders",
+          "Tax calculation fields and tax-ready order totals",
+          "Subscription or recurring billing structures",
+          "Basic unit price only — add advanced pricing later",
+        ],
+      },
+    ];
+  }
+  if (keyed.includes("project")) {
+    return [
+      {
+        id: "pm-work",
+        prompt: "What should be the main unit of work in this plan?",
+        options: [
+          "Projects as the primary container, with tasks underneath",
+          "Tasks as the primary work item people update daily",
+          "Projects and tasks are equally important from day one",
+          "Sprint or agile work items more than classic projects",
+        ],
+      },
+      {
+        id: "pm-style",
+        prompt: "Which planning style should the first model support?",
+        options: [
+          "Classic project plans with start and end dates",
+          "Sprint-based agile planning with iterations",
+          "Kanban-style boards without strict sprint cycles",
+          "A mixed model that can support dates and agile fields",
+        ],
+      },
+      {
+        id: "pm-assign",
+        prompt: "How is work usually assigned in your team?",
+        options: [
+          "Project managers assign work across the team",
+          "Team leads assign work within their groups",
+          "Individuals mostly self-assign from a shared backlog",
+          "Assignment is mixed depending on the project",
+        ],
+      },
+      {
+        id: "pm-time",
+        prompt: "Should estimating or time tracking be part of v1?",
+        options: [
+          "Estimates only — no time logging yet",
+          "Time tracking on tasks from the start",
+          "Both estimates and logged time in the first plan",
+          "Neither yet — focus on status and ownership first",
+        ],
+      },
+    ];
+  }
+  if (keyed.includes("finance")) {
+    return [
+      {
+        id: "fin-focus",
+        prompt: "What should this finance plan prioritize first?",
+        options: [
+          "Customer invoicing and payment status",
+          "Employee or operational expense tracking",
+          "Department budgets and spend visibility",
+          "Invoice, expense, and budget objects together in v1",
+        ],
+      },
+      {
+        id: "fin-currency",
+        prompt: "How should currency and tax be handled in the first release?",
+        options: [
+          "Support multi-currency amounts and tax fields together",
+          "Single currency with tax fields ready on financial records",
+          "Single currency and no tax complexity yet",
+          "Decide later — keep money fields simple for now",
+        ],
+      },
+      {
+        id: "fin-approve",
+        prompt: "Who should approve expenses and invoices in this model?",
+        options: [
+          "Line managers approve before finance reviews",
+          "Finance team owns approvals end to end",
+          "Both managers and finance are part of the approval path",
+          "No approval workflow in v1 — statuses are updated manually",
+        ],
+      },
+      {
+        id: "fin-coa",
+        prompt: "Should accounts connect to a chart of accounts early?",
+        options: [
+          "Yes — chart-of-accounts mapping is required in v1",
+          "Optional mapping is enough for the first release",
+          "Not needed — keep a simpler account list",
+          "We’ll import the chart later; don’t block the plan on it",
+        ],
+      },
+    ];
+  }
+  if (keyed.includes("it") || keyed.includes("service")) {
+    return [
+      {
+        id: "it-priority",
+        prompt: "What should the first IT service plan prioritize?",
+        options: [
+          "Support tickets and request handling",
+          "Asset tracking as the foundation",
+          "Incident response and major-issue handling",
+          "A broader ITSM set spanning tickets, assets, and incidents",
+        ],
+      },
+      {
+        id: "it-requester",
+        prompt: "Who should be able to raise requests in this model?",
+        options: [
+          "Internal employees only",
+          "Employees plus external customers or vendors",
+          "Service agents create records on behalf of requesters",
+          "A mixed model depending on the request type",
+        ],
+      },
+      {
+        id: "it-sla",
+        prompt: "How much service-level structure do tickets need on day one?",
+        options: [
+          "Full SLAs, priorities, and assignment queues",
+          "Priority and status are enough without formal SLAs",
+          "A simple open / in-progress / closed flow only",
+          "Defer SLA design until after the core ticket fields are set",
+        ],
+      },
+      {
+        id: "it-ci",
+        prompt: "Should assets or configuration items link to incidents early?",
+        options: [
+          "Yes — every incident should be able to reference related assets",
+          "Optional links are fine; don’t require them",
+          "Keep assets separate from incidents for now",
+          "Decide after we see how agents work the first ticket flow",
+        ],
+      },
+    ];
+  }
+
+  return [
+    {
+      id: "gen-users",
+      prompt: `Who are the main users this ${theme} plan should optimize for first?`,
+      options: [
+        "Internal teams operating the process day to day",
+        "External customers interacting with the records",
+        "Both internal operators and external customers",
+        "I’m not sure yet — recommend a practical default",
+      ],
+    },
+    {
+      id: "gen-core",
+      prompt: `Which object should act as the system of record in this plan?`,
+      options: [
+        `${primary} should be the primary system of record`,
+        `${secondary} should own the main workflow`,
+        `${primary} and ${secondary} are equally central`,
+        "Undecided — propose the simplest core object",
+      ],
+    },
+    {
+      id: "gen-scope",
+      prompt: "How wide should the first release be?",
+      options: [
+        `Start with ${names.slice(0, 2).join(" and ") || "the core objects"} only`,
+        `Include ${names.slice(0, 3).join(", ") || "most planned objects"} in v1`,
+        "Include all planned objects in the first draft",
+        "Start even smaller and grow after validation",
+      ],
+    },
+    {
+      id: "gen-rules",
+      prompt: "Which rule should the plan account for before we draft fields?",
+      options: [
+        "Approval steps between statuses or roles",
+        "Integrations with tools outside this app",
+        "Compliance or retention requirements",
+        "None — keep the first plan intentionally lean",
+      ],
+    },
+  ];
+}
+
+function BlinkDot() {
+  return (
+    <span
+      aria-hidden
+      style={{
+        display: "inline-block",
+        width: 6,
+        height: 6,
+        borderRadius: "50%",
+        background: "var(--app-accent)",
+        marginTop: 6,
+        flexShrink: 0,
+        animation: "aiPulse 1s ease-in-out infinite",
+      }}
+    />
+  );
+}
+
 function AiChatSidebar({
   entries,
   changeDraft,
@@ -226,6 +592,8 @@ function AiChatSidebar({
   onSubmitChange,
   changeBusy,
   askDisabled,
+  inputPlaceholder,
+  onSelectQuestionOption,
 }: {
   entries: ChatEntry[];
   changeDraft: string;
@@ -233,6 +601,8 @@ function AiChatSidebar({
   onSubmitChange: () => void;
   changeBusy: boolean;
   askDisabled?: boolean;
+  inputPlaceholder?: string;
+  onSelectQuestionOption?: (entryId: string, option: string) => void;
 }) {
   const listRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -241,6 +611,13 @@ function AiChatSidebar({
   }, [entries, changeBusy]);
 
   const canSend = Boolean(changeDraft.trim()) && !changeBusy && !askDisabled;
+  let lastAssistantIdx = -1;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i]?.kind === "assistant") {
+      lastAssistantIdx = i;
+      break;
+    }
+  }
 
   return (
     <div
@@ -254,12 +631,13 @@ function AiChatSidebar({
         borderRight: "1px solid var(--app-border)",
       }}
     >
+      <style>{`@keyframes aiPulse{0%,100%{opacity:0.45}50%{opacity:1}}`}</style>
       <div
         ref={listRef}
         className="ai-chat-scroll flex-1 overflow-y-auto px-3 py-4"
         style={{ minHeight: 0 }}
       >
-        {entries.map(entry => {
+        {entries.map((entry, entryIndex) => {
           if (entry.kind === "user") {
             return (
               <div key={entry.id} className="flex items-start gap-2" style={{ marginBottom: 16 }}>
@@ -300,98 +678,104 @@ function AiChatSidebar({
             );
           }
 
+          const lines = entry.text.split("\n").filter(Boolean);
+          const titleLine = entry.tone === "log" ? null : lines[0];
+          const bodyLines = entry.tone === "log" ? lines : lines.slice(1);
+          const isQuestion = Boolean(entry.question);
+          const answered = Boolean(entry.selectedOption);
+          const showActionDot = entryIndex === lastAssistantIdx;
+
           return (
             <div key={entry.id} style={{ marginBottom: 18 }}>
               {(entry.duration || entry.working) && (
-                <button
-                  type="button"
+                <div
                   style={{
-                    border: "none",
-                    background: "transparent",
-                    padding: 0,
                     marginBottom: 6,
                     color: "var(--app-text-subtle)",
-                    fontSize: 12,
-                    fontFamily: "inherit",
-                    cursor: "default",
+                    fontSize: 11,
+                    fontWeight: 550,
+                    letterSpacing: "0.02em",
                     display: "inline-flex",
                     alignItems: "center",
                     gap: 4,
                   }}
                 >
-                  {entry.working ? "Working…" : entry.duration}
-                  <ChevronDown size={12} style={{ transform: "rotate(-90deg)", opacity: 0.7 }} />
-                </button>
+                  {entry.working ? "planning your object structure..." : entry.duration}
+                  <ChevronDown size={11} style={{ transform: "rotate(-90deg)", opacity: 0.7 }} />
+                </div>
               )}
-              <div
-                style={{
-                  color: "var(--app-text-primary)",
-                  fontSize: 13,
-                  lineHeight: 1.55,
-                  whiteSpace: "pre-wrap",
-                  marginBottom: entry.cardTitle ? 10 : 0,
-                }}
-              >
-                {entry.working && (
-                  <span
-                    style={{
-                      display: "inline-block",
-                      width: 6,
-                      height: 6,
-                      borderRadius: "50%",
-                      background: "var(--app-accent)",
-                      marginRight: 8,
-                      verticalAlign: "middle",
-                      animation: "aiPulse 1s ease-in-out infinite",
-                    }}
-                  />
-                )}
-                {entry.text}
-              </div>
-              {entry.cardTitle && !entry.working && (
-                <>
-                  <div
-                    style={{
-                      borderRadius: 12,
-                      border: "1px solid var(--app-border)",
-                      background: "var(--app-shell-bg-elevated)",
-                      padding: "12px 12px 12px 14px",
-                      marginBottom: 8,
-                    }}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div style={{
-                          color: "var(--app-text-primary)",
-                          fontSize: 13,
-                          fontWeight: 600,
-                          lineHeight: 1.35,
-                        }}>
-                          {entry.cardTitle}
-                        </div>
-                        {entry.versionLabel && (
-                          <div style={{ color: "var(--app-text-muted)", fontSize: 12, marginTop: 4 }}>
-                            {entry.versionLabel}
-                          </div>
-                        )}
-                      </div>
-                      <button
-                        type="button"
-                        aria-label="More"
-                        style={{
-                          ...BTN_GHOST,
-                          width: 28,
-                          height: 28,
-                          padding: 0,
-                          color: "var(--app-text-subtle)",
-                        }}
-                      >
-                        <MoreHorizontal size={16} />
-                      </button>
+
+              <div className="flex items-start gap-2">
+                {showActionDot ? <BlinkDot /> : <span style={{ width: 6, flexShrink: 0 }} />}
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  {titleLine && (
+                    <div
+                      style={{
+                        color: "var(--app-text-primary)",
+                        fontSize: 13,
+                        fontWeight: 650,
+                        lineHeight: 1.45,
+                        marginBottom: bodyLines.length || isQuestion ? 4 : 0,
+                      }}
+                    >
+                      {titleLine}
                     </div>
-                  </div>
-                </>
-              )}
+                  )}
+
+                  {(entry.tone === "log" ? lines : bodyLines).map((line, li) => (
+                    <div
+                      key={li}
+                      style={{
+                        color: entry.tone === "log" ? "var(--app-text-secondary)" : "var(--app-text-muted)",
+                        fontSize: entry.tone === "log" ? 12 : 12.5,
+                        lineHeight: 1.5,
+                        marginBottom: 2,
+                      }}
+                    >
+                      {line}
+                    </div>
+                  ))}
+
+                  {entry.question && (
+                    <div className="flex flex-col gap-1.5" style={{ marginTop: 10 }}>
+                      {entry.question.options.map(option => {
+                        const selected = entry.selectedOption === option;
+                        const locked = answered;
+                        return (
+                          <button
+                            key={option}
+                            type="button"
+                            disabled={locked || changeBusy || askDisabled}
+                            onClick={() => onSelectQuestionOption?.(entry.id, option)}
+                            style={{
+                              textAlign: "left",
+                              borderRadius: 10,
+                              border: `1px solid ${
+                                selected
+                                  ? "var(--app-border-accent)"
+                                  : "var(--app-border)"
+                              }`,
+                              background: selected
+                                ? "color-mix(in srgb, var(--app-accent) 14%, transparent)"
+                                : "var(--app-shell-bg-subtle)",
+                              color: "var(--app-text-primary)",
+                              fontSize: 12.5,
+                              fontWeight: 400,
+                              lineHeight: 1.4,
+                              padding: "8px 10px",
+                              cursor: locked || changeBusy || askDisabled ? "default" : "pointer",
+                              opacity: locked && !selected ? 0.55 : 1,
+                              fontFamily: "inherit",
+                            }}
+                          >
+                            {option}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
             </div>
           );
         })}
@@ -413,7 +797,7 @@ function AiChatSidebar({
             onChange={e => onChangeDraft(e.target.value)}
             disabled={askDisabled || changeBusy}
             rows={2}
-            placeholder={askDisabled ? "Generating…" : "Ask for changes"}
+            placeholder={inputPlaceholder ?? (askDisabled ? "Planning…" : "Ask for changes")}
             onKeyDown={e => {
               if (e.key === "Enter" && !e.shiftKey && canSend) {
                 e.preventDefault();
@@ -1189,7 +1573,7 @@ export function CreateObjectAIPanel({
   useEffect(() => { onPreviewChangeRef.current = onPreviewChange; });
 
   const [prompt, setPrompt] = useState("");
-  const [phase, setPhase] = useState<"input" | "generating" | "review" | "deploy">("input");
+  const [phase, setPhase] = useState<"input" | "clarifying" | "generating" | "review" | "deploy">("input");
   const [suite, setSuite] = useState<GenSuite | null>(null);
   const [revealed, setRevealed] = useState<{ obj: number; field: number }>({ obj: 0, field: -1 });
   const [editedObjects, setEditedObjects] = useState<GenObject[]>([]);
@@ -1201,6 +1585,9 @@ export function CreateObjectAIPanel({
   const [changeDraft, setChangeDraft] = useState("");
   const [changeBusy, setChangeBusy] = useState(false);
   const [versionNum, setVersionNum] = useState(0);
+  const [questionsPending, setQuestionsPending] = useState(false);
+  const [pendingQuestions, setPendingQuestions] = useState<ClarifyingQuestion[]>([]);
+  const [questionIndex, setQuestionIndex] = useState(0);
 
   const totalFields = editedObjects.reduce((sum, o) => sum + o.fields.length, 0);
   const relationCount = useMemo(() => buildSuiteObjEdges(editedObjects).length, [editedObjects]);
@@ -1218,15 +1605,16 @@ export function CreateObjectAIPanel({
   const headerTitle = suite?.suiteName?.trim() || "Create with AI";
   const headerSub =
     phase === "input" ? "Describe a business domain"
-      : phase === "generating" ? "Generating objects…"
-        : phase === "review" ? `${editedObjects.length} objects · ${totalFields} fields`
-          : "Review & deploy to your graph";
+      : phase === "clarifying" ? "Clarifying your needs…"
+        : phase === "generating" ? "Creating your plan…"
+          : phase === "review" ? `${editedObjects.length} objects · ${totalFields} fields`
+            : "Build this plan to your graph";
 
   // Escape / back navigation
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
-      if (phase === "generating" || success || deploying) return;
+      if (phase === "generating" || phase === "clarifying" || success || deploying) return;
       if (phase === "deploy") { setPhase("review"); return; }
       if (phase === "review") { setPhase("input"); onPreviewChangeRef.current?.([], []); return; }
       onClose();
@@ -1235,10 +1623,70 @@ export function CreateObjectAIPanel({
     return () => window.removeEventListener("keydown", onKey);
   }, [phase, success, deploying, onClose]);
 
-  // Generation tick — gradual so users can follow each object/field
+  // Clarifying — think, then ask 4 questions before creating the plan
+  useEffect(() => {
+    if (phase !== "clarifying" || !suite) return;
+    setRevealed({ obj: -1, field: -1 });
+    onPreviewChangeRef.current?.([], []);
+
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const THINKING_MS = 4200;
+
+    timer = setTimeout(() => {
+      if (cancelled) return;
+      const questions = buildClarifyingQuestions(suite).slice(0, 4);
+      const first = questions[0];
+      setPendingQuestions(questions);
+      setQuestionIndex(0);
+      setQuestionsPending(true);
+      setChatLog(prev => {
+        const closed = prev.map(entry => (
+          entry.kind === "assistant" && entry.working
+            ? {
+                ...entry,
+                working: false,
+                duration: "Thought for a few seconds",
+              }
+            : entry
+        ));
+        const next: ChatEntry[] = [
+          ...closed,
+          {
+            id: uid("doubt"),
+            kind: "assistant",
+            tone: "title",
+            text: [
+              "I have a few doubts before drafting",
+              "Answer these so the object plan matches how you actually work.",
+            ].join("\n"),
+          },
+        ];
+        if (first) {
+          next.push({
+            id: uid("q"),
+            kind: "assistant",
+            tone: "title",
+            text: first.prompt,
+            question: first,
+            questionStep: 1,
+            questionTotal: questions.length,
+          });
+        }
+        return next;
+      });
+    }, THINKING_MS);
+
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [phase, suite]);
+
+  // Generation tick — create the plan only after questions are answered
   useEffect(() => {
     if (phase !== "generating" || !suite) return;
-    setRevealed({ obj: 0, field: -1 });
+    setRevealed({ obj: -1, field: -1 });
 
     const allTicks: Array<{ obj: number; field: number }> = [];
     suite.objects.forEach((obj, oi) => {
@@ -1246,12 +1694,13 @@ export function CreateObjectAIPanel({
       obj.fields.forEach((_, fi) => allTicks.push({ obj: oi, field: fi }));
     });
 
-    let i = 0;
+    let i = -1;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const OBJECT_PAUSE_MS = 720;
     const FIELD_PAUSE_MS = 380;
     const FINISH_HOLD_MS = 700;
+    const progressId = uid("plan");
 
     const schedule = (delay: number, fn: () => void) => {
       timer = setTimeout(() => {
@@ -1260,20 +1709,55 @@ export function CreateObjectAIPanel({
       }, delay);
     };
 
+    const appendPlanLog = (line: string, workingText?: string) => {
+      setChatLog(prev => {
+        const withoutProgress = prev.filter(e => e.id !== progressId);
+        const next: ChatEntry[] = [
+          ...withoutProgress,
+          { id: uid("log"), kind: "assistant", text: line, tone: "log" },
+        ];
+        if (workingText) {
+          next.push({
+            id: progressId,
+            kind: "assistant",
+            text: workingText,
+            working: true,
+            tone: "body",
+          });
+        }
+        return next;
+      });
+    };
+
     const advance = () => {
       i++;
       if (i < allTicks.length) {
         const tick = allTicks[i];
         setRevealed(tick);
         const obj = suite.objects[tick.obj];
-        const status = tick.field < 0
-          ? `Creating object · ${obj?.name ?? "…"}`
-          : `Adding field · ${obj?.fields[tick.field]?.label ?? "…"} on ${obj?.name ?? "…"}`;
-        setChatLog(prev => prev.map(entry => (
-          entry.kind === "assistant" && entry.working
-            ? { ...entry, text: status }
-            : entry
-        )));
+        if (obj && tick.field < 0) {
+          appendPlanLog(
+            buildObjectPlanLogLine(obj, 0),
+            `Creating your plan · ${obj.name}`,
+          );
+        } else if (obj && tick.field === obj.fields.length - 1) {
+          appendPlanLog(
+            buildObjectPlanLogLine(obj, obj.fields.length),
+            tick.obj < suite.objects.length - 1
+              ? `Creating your plan · ${suite.objects[tick.obj + 1]?.name ?? "next"}`
+              : "Creating your plan · wrapping up",
+          );
+        } else if (obj && tick.field >= 0) {
+          setChatLog(prev => prev.map(entry => (
+            entry.id === progressId
+              ? {
+                  ...entry,
+                  text: `Creating your plan · ${obj.name}`,
+                  working: true,
+                }
+              : entry
+          )));
+        }
         schedule(tick.field < 0 ? OBJECT_PAUSE_MS : FIELD_PAUSE_MS, advance);
       } else {
         setRevealed(allTicks[allTicks.length - 1]);
@@ -1285,24 +1769,40 @@ export function CreateObjectAIPanel({
           setEditedObjects(enriched);
           setSelectedObj(0);
           setSelectedFieldIdx(null);
-          setChatLog(prev => prev.map(entry => (
-            entry.kind === "assistant" && entry.working
-              ? {
-                  ...entry,
-                  working: false,
-                  duration: "Worked for a few seconds",
-                  text: `Done. Created ${enriched.length} objects and ${fieldTotal} fields for ${suite.suiteName}. Refine live on the graph, or ask for changes below.`,
-                  cardTitle: suiteThemeHeading(suite.suiteName),
-                  versionLabel: "Version 1",
-                }
-              : entry
-          )));
+          setChatLog(prev => {
+            const withoutProgress = prev.filter(e => e.id !== progressId);
+            return [
+              ...withoutProgress,
+              {
+                id: uid("done"),
+                kind: "assistant",
+                duration: "Planned for a few seconds",
+                tone: "title",
+                text: [
+                  "Plan ready",
+                  `Drafted ${enriched.length} objects and ${fieldTotal} fields for ${suite.suiteName}.`,
+                  "Review the structure on the graph, ask for changes, or hit Build when you’re ready.",
+                ].join("\n"),
+              },
+            ];
+          });
           setPhase("review");
         });
       }
     };
 
+    setChatLog(prev => [
+      ...prev,
+      {
+        id: progressId,
+        kind: "assistant",
+        text: "Creating your plan from your answers…",
+        working: true,
+        tone: "body",
+      },
+    ]);
     schedule(OBJECT_PAUSE_MS, advance);
+
     return () => {
       cancelled = true;
       if (timer) clearTimeout(timer);
@@ -1313,7 +1813,7 @@ export function CreateObjectAIPanel({
   useEffect(() => {
     const cb = onPreviewChangeRef.current;
     if (!cb) return;
-    if (phase === "input" || !suite) {
+    if (phase === "input" || phase === "clarifying" || !suite) {
       cb([], []);
       return;
     }
@@ -1374,6 +1874,11 @@ export function CreateObjectAIPanel({
     const s = inferSuite(text);
     setSuite(s);
     setVersionNum(1);
+    setQuestionsPending(false);
+    setPendingQuestions([]);
+    setQuestionIndex(0);
+    setEditedObjects([]);
+    setRevealed({ obj: -1, field: -1 });
     setChangeDraft("");
     setChangeBusy(false);
     setChatLog([
@@ -1381,25 +1886,119 @@ export function CreateObjectAIPanel({
       {
         id: uid("asst"),
         kind: "assistant",
-        text: `Generating ${s.suiteName} — objects and fields will appear on the graph…`,
+        text: buildThinkingMessage(s.suiteName),
         working: true,
+        tone: "title",
       },
     ]);
-    setPhase("generating");
+    setPhase("clarifying");
   }, [prompt]);
 
+  const handleSelectQuestionOption = useCallback((entryId: string, option: string) => {
+    if (!questionsPending || changeBusy || phase !== "clarifying") return;
+
+    setChatLog(prev => [
+      ...prev.map(entry => (
+        entry.id === entryId
+          ? { ...entry, selectedOption: option }
+          : entry
+      )),
+      { id: uid("user"), kind: "user", text: option },
+    ]);
+
+    const nextIndex = questionIndex + 1;
+    if (nextIndex < pendingQuestions.length) {
+      const nextQ = pendingQuestions[nextIndex];
+      setQuestionIndex(nextIndex);
+      window.setTimeout(() => {
+        setChatLog(prev => [
+          ...prev,
+          {
+            id: uid("q"),
+            kind: "assistant",
+            tone: "title",
+            text: nextQ.prompt,
+            question: nextQ,
+            questionStep: nextIndex + 1,
+            questionTotal: pendingQuestions.length,
+          },
+        ]);
+      }, 280);
+      return;
+    }
+
+    setQuestionsPending(false);
+    setPendingQuestions([]);
+    setChangeBusy(true);
+
+    const understandId = uid("understood");
+    const thinkId = uid("think");
+
+    // 1) Acknowledge that answers were understood
+    setChatLog(prev => [
+      ...prev,
+      {
+        id: understandId,
+        kind: "assistant",
+        tone: "title",
+        duration: "Understood your inputs",
+        text: [
+          "Got it — I’ve locked in your answers",
+          "I’m matching them to the objects, fields, and relationships this suite needs.",
+        ].join("\n"),
+      },
+    ]);
+
+    // 2) Show thinking, then 3) move into planning
+    window.setTimeout(() => {
+      setChatLog(prev => [
+        ...prev,
+        {
+          id: thinkId,
+          kind: "assistant",
+          tone: "title",
+          text: [
+            "Thinking through the structure",
+            "Checking which objects come first, how they connect, and what belongs in v1…",
+          ].join("\n"),
+          working: true,
+        },
+      ]);
+
+      window.setTimeout(() => {
+        setChatLog(prev => prev.map(entry => (
+          entry.id === thinkId
+            ? {
+                ...entry,
+                working: false,
+                duration: "Thought for a few seconds",
+                text: [
+                  "Plan sketched",
+                  "Next I’ll draft the objects and fields from that plan.",
+                ].join("\n"),
+              }
+            : entry
+        )));
+        setChangeBusy(false);
+        setPhase("generating");
+      }, 2800);
+    }, 900);
+  }, [questionsPending, changeBusy, phase, questionIndex, pendingQuestions]);
+
   const handleAskForChanges = useCallback(() => {
-    if (!changeDraft.trim() || changeBusy || phase === "generating") return;
+    if (!changeDraft.trim() || changeBusy || phase === "generating" || phase === "clarifying") return;
+    if (questionsPending) return;
     const text = changeDraft.trim();
     setChangeDraft("");
     setChangeBusy(true);
     const nextVersion = versionNum + 1;
     setVersionNum(nextVersion);
     const workingId = uid("asst");
+
     setChatLog(prev => [
       ...prev,
       { id: uid("user"), kind: "user", text },
-      { id: workingId, kind: "assistant", text: "Updating your object model…", working: true },
+      { id: workingId, kind: "assistant", text: "Updating your plan…", working: true, tone: "title" },
     ]);
     window.setTimeout(() => {
       setEditedObjects(prev => {
@@ -1409,10 +2008,9 @@ export function CreateObjectAIPanel({
             ? {
                 ...entry,
                 working: false,
-                duration: "Worked for a few seconds",
+                duration: "Planned for a few seconds",
                 text: result.summary,
-                cardTitle: result.cardTitle,
-                versionLabel: `Version ${nextVersion}`,
+                tone: "title",
               }
             : entry
         )));
@@ -1421,7 +2019,7 @@ export function CreateObjectAIPanel({
         return result.objects;
       });
     }, 850);
-  }, [changeDraft, changeBusy, phase, versionNum]);
+  }, [changeDraft, changeBusy, phase, versionNum, questionsPending]);
 
   const updateObject = useCallback((oi: number, patch: Partial<GenObject>) => {
     setEditedObjects(prev => prev.map((o, i) => (i === oi ? { ...o, ...patch } : o)));
@@ -1510,8 +2108,10 @@ export function CreateObjectAIPanel({
     setTimeout(onClose, 1800);
   }, [suite, editedObjects, onObjectCreated, onClose, deploying]);
 
-  const canContinueReview = editedObjects.length > 0 && editedObjects.every(o => o.name.trim() && o.fields.length > 0);
-  const canDeploy = canContinueReview && nameCollisions.length === 0 && !deploying;
+  const objectsReady = editedObjects.length > 0
+    && editedObjects.every(o => o.name.trim() && o.fields.length > 0);
+  const canContinueReview = objectsReady && phase === "review";
+  const canDeploy = objectsReady && phase === "deploy" && nameCollisions.length === 0 && !deploying;
 
   // ── Success ──────────────────────────────────────────────────────────────────
   if (success) {
@@ -1738,23 +2338,37 @@ export function CreateObjectAIPanel({
     );
   }
 
-  // ── Generating transition ────────────────────────────────────────────────────
-  if (phase === "generating" && suite) {
-    const currentObj = suite.objects[revealed.obj];
-    const fieldsShownOnCurrent = revealed.field < 0 ? 0 : revealed.field + 1;
-    const generatedCount = suite.objects.slice(0, revealed.obj).reduce((sum, o) => sum + o.fields.length, 0)
-      + fieldsShownOnCurrent;
+  // ── Clarifying + generating transition ───────────────────────────────────────
+  if ((phase === "clarifying" || phase === "generating") && suite) {
+    const clarifying = phase === "clarifying";
+    const thinking = revealed.obj < 0;
+    const currentObj = clarifying || thinking ? undefined : suite.objects[revealed.obj];
+    const fieldsShownOnCurrent = clarifying || thinking || revealed.field < 0 ? 0 : revealed.field + 1;
+    const generatedCount = clarifying || thinking
+      ? 0
+      : suite.objects.slice(0, revealed.obj).reduce((sum, o) => sum + o.fields.length, 0)
+        + fieldsShownOnCurrent;
     const totalFieldCount = suite.objects.reduce((sum, o) => sum + o.fields.length, 0);
-    const tickIndex = suite.objects.slice(0, revealed.obj).reduce((sum, o) => sum + 1 + o.fields.length, 0)
-      + (revealed.field < 0 ? 0 : revealed.field + 1);
+    const tickIndex = clarifying || thinking
+      ? -1
+      : suite.objects.slice(0, revealed.obj).reduce((sum, o) => sum + 1 + o.fields.length, 0)
+        + (revealed.field < 0 ? 0 : revealed.field + 1);
     const totalTicks = suite.objects.reduce((sum, o) => sum + 1 + o.fields.length, 0);
-    const progress = Math.min(100, Math.round(((tickIndex + 1) / Math.max(totalTicks, 1)) * 100));
+    const progress = clarifying
+      ? Math.min(100, Math.round(((questionIndex + (questionsPending ? 0 : 1)) / 4) * 100))
+      : thinking
+        ? 2
+        : Math.min(100, Math.round(((tickIndex + 1) / Math.max(totalTicks, 1)) * 100));
     const fieldsToShow = !currentObj
       ? []
       : (revealed.field < 0 ? [] : currentObj.fields.slice(0, revealed.field + 1));
-    const statusLabel = revealed.field < 0
-      ? `Creating object · ${currentObj?.name ?? "…"}`
-      : `Adding field · ${currentObj?.fields[revealed.field]?.label ?? "…"}`;
+    const statusLabel = clarifying
+      ? (questionsPending ? `Question ${Math.min(questionIndex + 1, 4)} of 4` : "Understanding your needs…")
+      : thinking
+        ? "Creating object structure…"
+        : revealed.field < 0
+          ? `Creating object · ${currentObj?.name ?? "…"}`
+          : `Adding field · ${currentObj?.fields[revealed.field]?.label ?? "…"}`;
     const leftPanelW = AI_CHAT_W;
     const rightPanelW = 300;
 
@@ -1779,7 +2393,9 @@ export function CreateObjectAIPanel({
               right={(
                 <div className="flex items-center gap-3">
                   <span style={{ color: "var(--app-text-muted)", fontSize: 12 }}>
-                    {generatedCount}/{totalFieldCount} fields
+                    {clarifying
+                      ? `${Math.min(questionIndex + (questionsPending ? 0 : 1), 4)}/4 answered`
+                      : `${generatedCount}/${totalFieldCount} fields`}
                   </span>
                   <div style={{
                     width: 120, height: 4, borderRadius: 999, overflow: "hidden",
@@ -1804,10 +2420,45 @@ export function CreateObjectAIPanel({
             onChangeDraft={setChangeDraft}
             onSubmitChange={handleAskForChanges}
             changeBusy={changeBusy}
-            askDisabled
+            askDisabled={!clarifying || !questionsPending}
+            inputPlaceholder={
+              clarifying
+                ? (questionsPending ? "Pick an option above to continue…" : "Understanding…")
+                : "Creating your plan…"
+            }
+            onSelectQuestionOption={handleSelectQuestionOption}
           />
 
-          {/* CENTER — floating field card over live graph */}
+          {/* CENTER — floating field card over live graph (after answers) */}
+          {clarifying && (
+            <div
+              className="pointer-events-none fixed z-[61] flex flex-col items-center justify-center"
+              style={{
+                left: `calc(${leftPanelW}px + (100vw - ${leftPanelW + rightPanelW}px) / 2)`,
+                top: 72,
+                bottom: 24,
+                transform: "translateX(-50%)",
+                width: `min(420px, calc(100vw - ${leftPanelW + rightPanelW + 32}px))`,
+                minWidth: 280,
+                borderRadius: 16,
+                background: "var(--app-shell-bg-floating-soft)",
+                border: "1px solid var(--app-border)",
+                boxShadow: "var(--app-wizard-floating-shadow)",
+                backdropFilter: "blur(5px) saturate(1.02)",
+                WebkitBackdropFilter: "blur(5px) saturate(1.02)",
+                padding: 24,
+                textAlign: "center",
+              }}
+            >
+              <div style={{ color: "var(--app-text-primary)", fontSize: 14, fontWeight: 650, marginBottom: 8 }}>
+                Plan paused for questions
+              </div>
+              <div style={{ color: "var(--app-text-muted)", fontSize: 12.5, lineHeight: 1.5 }}>
+                Answer the clarifying questions in chat. The object structure will start building here once your needs are clear.
+              </div>
+            </div>
+          )}
+
           {currentObj && (
             <div
               className="pointer-events-auto fixed z-[61] flex flex-col"
@@ -1955,7 +2606,7 @@ export function CreateObjectAIPanel({
                         width: 6, height: 6, borderRadius: "50%", background: "var(--app-accent)",
                         animation: "aiPulse 1s ease-in-out infinite",
                       }} />
-                      <span style={{ color: "var(--app-accent)", fontSize: 12, fontWeight: 600 }}>Generating</span>
+                      <span style={{ color: "var(--app-accent)", fontSize: 12, fontWeight: 600 }}>Planning</span>
                     </div>
                   </div>
                   <div style={{ marginBottom: 8 }}>
@@ -1975,7 +2626,13 @@ export function CreateObjectAIPanel({
                   ))}
                 </>
               ) : (
-                <div style={{ color: "var(--app-text-muted)", fontSize: 12 }}>Waiting for first object…</div>
+                <div style={{ color: "var(--app-text-muted)", fontSize: 12 }}>
+                  {clarifying
+                    ? "Waiting for your answers in chat…"
+                    : thinking
+                      ? "Creating object structure…"
+                      : "Waiting for first object…"}
+                </div>
               )}
             </div>
           </div>
@@ -2021,7 +2678,7 @@ export function CreateObjectAIPanel({
                     } : {}),
                   }}
                 >
-                  Review & deploy
+                  Build
                 </button>
               )}
             />
@@ -2033,6 +2690,12 @@ export function CreateObjectAIPanel({
             onChangeDraft={setChangeDraft}
             onSubmitChange={handleAskForChanges}
             changeBusy={changeBusy}
+            inputPlaceholder={
+              questionsPending
+                ? "Pick an option above to continue…"
+                : "Ask for changes"
+            }
+            onSelectQuestionOption={handleSelectQuestionOption}
           />
 
           {/* CENTER — wizard floating field card */}
